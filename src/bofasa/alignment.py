@@ -442,8 +442,6 @@ def create_near_scc_resolved_domain_protein_alignments(
 
         # Load MGE protein sets
         isfinder_file: str = os.path.join(bofasa_prep_dir, 'Sample_IS_Element_Proteins.txt')
-        plasmid_file: str = os.path.join(bofasa_prep_dir, 'Sample_Plasmid_Proteins.txt')
-        phage_file: str = os.path.join(bofasa_prep_dir, 'Sample_Phage_Proteins.txt')
 
         mge_set: Set[str] = set()
 
@@ -454,19 +452,11 @@ def create_near_scc_resolved_domain_protein_alignments(
                     ls = line.split('\t')
                     mge_set.add(ls[1])
 
-        if os.path.isfile(plasmid_file):
-            with open(plasmid_file) as opf:
-                for line in opf:
-                    line = line.strip()
-                    ls = line.split('\t')
-                    mge_set.add(ls[1])
-
-        if os.path.isfile(phage_file):
-            with open(phage_file) as opf:
-                for line in opf:
-                    line = line.strip()
-                    ls = line.split('\t')
-                    mge_set.add(ls[1])
+        # Proteins on plasmids or phages (geNomad or user-provided coordinates)
+        from .mge import load_mge_protein_annotations
+        mge_type_proteins, _ = load_mge_protein_annotations(bofasa_prep_dir)
+        for type_proteins in mge_type_proteins.values():
+            mge_set.update(type_proteins)
 
         # Parse domain ortholog groups and filter by MGE content and single-copy status
         prot_to_og: Dict[str, str] = {}

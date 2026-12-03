@@ -194,12 +194,41 @@ bofasa prep -i <genome1.fasta> <genome2.gbk> ... -o <output-dir> [OPTIONS]
 - `-rlt, --rename-locus-tags`: Rename locus tags in GenBank files and annotation directories (Prokka/Bakta)
 - `-rg, --run-genomad`: Run genomad for phage/plasmid annotation
 - `-gs, --genomad-splits`: Number of chunks geNomad splits its database into (geNomad `--splits`); more splits lower memory usage at the cost of speed (default: 8)
-- `-emg, --extract-mge-genomes`: Extract mobile genetic element (phage/plasmid) genomes identified by genomad (requires -rg)
+- `-mc, --mge-coordinates`: File with manually specified plasmid/phage coordinates - an alternative to `-rg` ([see below](#manually-specified-mge-coordinates))
+- `-emg, --extract-mge-genomes`: Extract mobile genetic elements identified by geNomad (`-rg`) or given with `-mc` as separate genomes (requires `-rg` or `-mc`)
 - `-sds, --skip-domain-splitting`: Skip domain-annotation based splitting of coding sequences
 - `-ntdo, --no-trim-domain-overlaps`: Do not trim minor (<10%) overlaps between accepted Pfam domains (by default they are trimmed so each domain yields exactly one correctly labelled chunk); restores v1.2.2 behavior
 - `-mm, --max-memory`: Optional cap on virtual memory (address space) in GB, not resident RAM; it usually needs to be well above real RAM use (default: no limit)
 - `-x, --ignore-upperbound-limit`: Ignore the upper bound limit for the number of genomes to process (default: 200)
 - `-y, --auto`: Automatically set `y` for all interactive prompts
+
+
+#### Manually specified MGE coordinates
+
+Instead of running geNomad, the locations of mobile genetic elements can be provided with `-mc/--mge-coordinates`. The file is tab-delimited with five columns:
+
+| Column | Description |
+|---|---|
+| 1 | Genome: sample name, FASTA/GenBank file name (e.g. `genome1.fna`), or Prokka/Bakta directory name |
+| 2 | Contig/record name (as in the FASTA header or GenBank record) |
+| 3 | Start coordinate (1-based, inclusive) |
+| 4 | End coordinate (1-based, inclusive) |
+| 5 | Type of element: `plasmid` or `phage` (case-insensitive) |
+
+Use `NA` for both start and end to mark an entire contig (e.g. a plasmid). Integrative and conjugative elements (ICEs) and other conjugative elements should be labelled `plasmid`. Lines starting with `#` and an optional header line are ignored.
+
+```
+genome1	contig_1	1053201	1098455	phage
+genome1	contig_2	NA	NA	plasmid
+genome2.gbk	NZ_CP012345.1	203345	251020	plasmid
+```
+
+```bash
+bofasa prep -i *.fasta -o prepared_data --mge-coordinates mge_coords.tsv
+bofasa prep -i *.fasta -o prepared_data --mge-coordinates mge_coords.tsv --extract-mge-genomes
+```
+
+Proteins overlapping each element are annotated with its type, and, as with geNomad, the results report the percentage of each ortholog group's instances on plasmids and on phages. With `-emg`, each element is extracted as a separate genome named `<genome>_plasmid_<N>` or `<genome>_phage_<N>` (e.g. `genome2_plasmid_1`); elements of the same genome must then not overlap. To avoid ambiguity with these names, sample names ending in `_plasmid_<number>` or `_phage_<number>` are not allowed.
 
 #### `bofasa run` - Execute Analysis
 Performs the main orthology analysis on prepared data.
@@ -271,6 +300,7 @@ bofasa also provides several additional utility scripts:
 - `list_og_matrix.py` - List an OrthoFinder-style ortholog group matrix in a simple two-column table format
 - `extract_focal_protein_dogs.py` - Extract the domain ortholog groups of a focal protein from bofasa results
 - `extract_genomad_proteomes.py` - Consolidate virus/prophage proteomes from multiple geNomad results directories
+- `query_og_pfam_domains.py` - Find protein ortholog groups with a Pfam domain of interest, reporting the percentage of members carrying the domain and an overview of their domain architectures
 - `visualize_og_context.py` - Visualize the context of focal ortholog groups of interest. ***Is still experimental!***
   
 **Note:** GenBank processing and Prodigal gene calling functionality is now integrated into the main `bofasa prep` command and no longer requires separate scripts.

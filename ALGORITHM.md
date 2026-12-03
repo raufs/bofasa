@@ -73,7 +73,8 @@ Gene Calling (if FASTA) or CDS Extraction (if GenBank)
 - `-m, --meta-mode`: Enables meta-genomic gene calling mode (useful for draft genomes or metagenomes)
 - `-rlt, --rename-locus-tags`: Forces regeneration of locus tags in GenBank files
 - `-rg, --run-genomad`: Run geNomad for annotation of phages and plasmids
-- `-emg, --extract-mge-genomes`: Extracts phages/plasmids to use as individual genomes (to use this option, your genomes should be complete)
+- `-mc, --mge-coordinates`: Manually specified plasmid/phage coordinates (alternative to `-rg`)
+- `-emg, --extract-mge-genomes`: Extracts MGEs to use as individual genomes (to use this option, your genomes should be complete)
 - `-mm, --max-memory`: Optional cap, in GB, on virtual memory (address space, via RLIMIT_AS) - not resident RAM. It is inherited by every external tool bofasa runs and usually needs to be well above actual RAM use (default: no limit)
 
 ## Step 2. Protein Extraction
@@ -120,21 +121,29 @@ Delineation of Proteins by Domain Coordinates
 ## Optional Step 4: Mobile Genetic Element Detection
 
 ```
-Genomes (if -rg specified)
-  ↓
-geNomad Analysis for Phage/Plasmid Identification
-  ↓
-Optional Extraction (if -emg)
+Genomes (if -rg specified)                 Manually specified MGE coordinates (if -mc specified)
+  ↓                                          ↓
+geNomad Analysis for Phage/Plasmid         Validation of genomes, contigs, coordinates and types
+Identification
+  ↓                                          ↓
+            MGE Regions (genome, contig, start, end, plasmid/phage)
+                              ↓
+            Annotation of Proteins Overlapping MGE Regions
+                              ↓
+            Optional Extraction (if -emg)
 ```
 
 **Key Parameters:**
 - `-rg, --run-genomad`: Enables geNomad for MGE (phage/plasmid) detection
-- `-emg, --extract-mge-genomes`: Extracts identified phage/plasmid sequences to be considered as separate genomes
+- `-mc, --mge-coordinates`: Tab-delimited file of manually specified MGEs - an alternative to `-rg` (the two cannot be combined). Columns: genome (sample name, FASTA/GenBank file name, or Prokka/Bakta directory name), contig/record, start, end (1-based, inclusive; `NA` for both marks the entire contig) and the type of element (`plasmid` or `phage`; ICEs and other conjugative elements should be labelled `plasmid`, as geNomad also does)
+- `-emg, --extract-mge-genomes`: Extracts the identified MGE sequences to be considered as separate genomes
 - `-gs, --genomad-splits` (default: 8): Number of chunks geNomad splits its database into (geNomad `--splits`); more splits lower memory usage at the cost of speed
 
 **Effects:**
-- `-rg` alone: Annotates MGEs but keeps them in original genomes
-- `-rg` + `-emg`: Creates separate genome files for each phage/plasmid
+- `-rg` or `-mc` alone: Annotates MGE proteins (any protein overlapping an MGE region) but keeps them in the original genomes
+- `-rg` or `-mc` + `-emg`: Creates separate genome files for each MGE, named `<genome>_plasmid_<N>` or `<genome>_phage_<N>`, reusing the gene calls of the parent genome and removing those genes from it. With `-mc`, MGE regions of the same genome must not overlap.
+- Sample names ending in `_plasmid_<number>` or `_phage_<number>` are rejected, since they could not be told apart from extracted MGE genomes.
+- Outputs: `Sample_MGE_Regions.txt` (MGE regions), `Sample_MGE_Proteins.txt` (sample, protein and MGE type of each MGE protein) and `Sample_MGE_Metadata.txt` (which samples are extracted MGEs, with their type and parent genome)
 
 **Rationale:**
 - Useful to understand how ortholog groups are distributed across autonomous mobile elements

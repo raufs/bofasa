@@ -25,7 +25,8 @@ from .utils import _iter_progress, multi_process, setup_ready_directory, load_ta
 from .processing import extract_gene_contexts
 from .core import generate_og_name
 from . import config
-from scipy import stats 
+from .mge import MGE_TYPES, MGERegion, load_genomad_mge_regions, load_mge_protein_annotations, mge_report_columns
+from scipy import stats
 
 def determine_ortholog_group_contexts(
     bofasa_prep_dir: str,
@@ -62,37 +63,19 @@ def determine_ortholog_group_contexts(
     try:
         # Load MGE annotation files
         isfinder_file = os.path.join(bofasa_prep_dir, 'Sample_IS_Element_Proteins.txt')
-        plasmid_file = os.path.join(bofasa_prep_dir, 'Sample_Plasmid_Proteins.txt')
-        phage_file = os.path.join(bofasa_prep_dir, 'Sample_Phage_Proteins.txt')
 
         ise_set: Set[str] = set([])
-        plasmid_set: Set[str] = set([])
-        phage_set: Set[str] = set([])
 
-        genomad_flag: bool = False
-        
         if os.path.isfile(isfinder_file):
             with open(isfinder_file) as oif:
                 for line in oif:
                     line = line.strip()
                     ls = line.split('\t')
                     ise_set.add(ls[1])
-        
-        if os.path.isfile(plasmid_file):
-            with open(plasmid_file) as opf:
-                for line in opf:
-                    line = line.strip()
-                    ls = line.split('\t')
-                    plasmid_set.add(ls[1])
-            genomad_flag = True
-        
-        if os.path.isfile(phage_file):
-            with open(phage_file) as opf:
-                for line in opf:
-                    line = line.strip()
-                    ls = line.split('\t')
-                    phage_set.add(ls[1])
-            genomad_flag = True
+
+        # MGE (geNomad or user-provided coordinates) annotations: one percentage column
+        # per MGE type (plasmid, phage). Without MGE annotation, the columns are NA.
+        mge_columns, mge_type_proteins, mge_annotated = mge_report_columns(bofasa_prep_dir)
 
         # Load ortholog group information
         og_genes: Dict[str, Set[str]] = defaultdict(set)
@@ -230,9 +213,8 @@ def determine_ortholog_group_contexts(
                 'Number of protein in OG', 'Single-copy', 'Context conservation score', 'Context conservation score - complete contexts', 
                 'Number of distinct neighbor OGs', 
                 'Number of distinct OGs from complete contexts', 'Avg. number of distinct neighbor OGs', 
-                'Avg. number of distinct neighbor OGs from complete contexts', 
-                'Percentage instances on plasmid (based on geNomad annotation)', 
-                'Percentage instances on phage (based on geNomad annotation)', 
+                'Avg. number of distinct neighbor OGs from complete contexts',
+            ] + mge_columns + [
                 'Percentage homologous to IS-elements (based on ISfinder database)', 'Instances', 'Contexts'
             ]) + '\n')
             
@@ -272,32 +254,24 @@ def determine_ortholog_group_contexts(
                     context_var_score_complete = round(avg_nog_complete/total_nog_complete, 2)
                 
                 # Calculate MGE percentages
-                plasmid_count = 0
-                phage_count = 0
-                is_count = 0
-                for p in og_proteins[og]:
-                    if p in phage_set:
-                        phage_count += 1
-                    if p in plasmid_set:
-                        plasmid_count += 1
-                    if p in ise_set:
-                        is_count += 1
-                    
-                plasmid_per = 100.0*(plasmid_count / float(num_contexts))
-                phage_per = 100.0*(phage_count / float(num_contexts))
+                mge_pers = []
+                for mge_type in MGE_TYPES:
+                    if not mge_annotated:
+                        mge_pers.append('NA')
+                        continue
+                    type_proteins = mge_type_proteins.get(mge_type, set())
+                    type_count = sum(1 for p in og_proteins[og] if p in type_proteins)
+                    mge_pers.append(100.0*(type_count / float(num_contexts)))
+                is_count = sum(1 for p in og_proteins[og] if p in ise_set)
                 ise_per = 100.0*(is_count / float(num_contexts))
 
-                if not genomad_flag:
-                    plasmid_per = 'NA'
-                    phage_per = 'NA'
-                
                 # Determine single-copy status
                 single_copy_status = 'Yes' if og_is_single_copy.get(og, False) else 'No'
                         
                 og_context_info_handle.write('\t'.join([str(x) for x in [
                     og, round(median_length, 2), nse_perc, num_samples, num_contexts, single_copy_status, context_var_score, 
                     context_var_score_complete, total_nog, total_nog_complete,
-                    avg_nog, avg_nog_complete, plasmid_per, phage_per, ise_per, '; '.join(og_proteins[og]), '; '.join(og_contexts[og])
+                    avg_nog, avg_nog_complete] + mge_pers + [ise_per, '; '.join(og_proteins[og]), '; '.join(og_contexts[og])
                 ]]) + '\n')
 
         # Create simplified plotting file
@@ -478,10 +452,9 @@ def create_final_report(
     - log_object: Logger instance
     """
     try:
-        # Detect presence of geNomad annotations to decide formatting of certain columns
-        plasmid_file: str = os.path.join(bofasa_prep_dir, "Sample_Plasmid_Proteins.txt")
-        phage_file: str = os.path.join(bofasa_prep_dir, "Sample_Phage_Proteins.txt")
-        genomad_flag: bool = os.path.isfile(plasmid_file) or os.path.isfile(phage_file)
+        # MGE percentage columns (one per MGE type) and whether MGE annotation was performed
+        mge_columns, _, mge_annotated = mge_report_columns(bofasa_prep_dir)
+        is_column = "Percentage homologous to IS-elements (based on ISfinder database)"
 
         # Columns to treat as numeric in the context table
         numeric_columns: List[str] = [
@@ -495,10 +468,7 @@ def create_final_report(
             "Number of distinct OGs from complete contexts",
             "Avg. number of distinct neighbor OGs",
             "Avg. number of distinct neighbor OGs from complete contexts",
-            "Percentage instances on plasmid (based on geNomad annotation)",
-            "Percentage instances on phage (based on geNomad annotation)",
-            "Percentage homologous to IS-elements (based on ISfinder database)",
-        ]
+        ] + mge_columns + [is_column]
 
         # Load the context table, dropping the last two columns (Instances, Contexts)
         results_df: pd.DataFrame = load_table_in_pandas_dataframe(
@@ -582,23 +552,22 @@ def create_final_report(
             {"type": "2_color_scale", "min_color": "#e6f5ab", "max_color": "#a4b36b", "min_value": 0.0, "max_value": max_context_var_comp, "min_type": "num", "max_type": "num"},
         )
 
-        if genomad_flag:
+        # Percentage color scales for the MGE columns (when annotated) and the IS-element column.
+        # Their positions depend on the number of MGE types, so look the letters up by name.
+        from xlsxwriter.utility import xl_col_to_name
+        percentage_columns = (mge_columns if mge_annotated else []) + [is_column]
+        for col in percentage_columns:
+            if col not in results_df.columns:
+                continue
+            letter = xl_col_to_name(list(results_df.columns).index(col))
             worksheet.conditional_format(
-                f"M2:M{num_rows}",
+                f"{letter}2:{letter}{num_rows}",
                 {"type": "2_color_scale", "min_color": "#ffffff", "max_color": "#ed9393", "min_value": 0.0, "max_value": 100.0, "min_type": "num", "max_type": "num"},
             )
-            worksheet.conditional_format(
-                f"N2:N{num_rows}",
-                {"type": "2_color_scale", "min_color": "#ffffff", "max_color": "#ed9393", "min_value": 0.0, "max_value": 100.0, "min_type": "num", "max_type": "num"},
-            )
-
-        worksheet.conditional_format(
-            f"O2:O{num_rows}",
-            {"type": "2_color_scale", "min_color": "#ffffff", "max_color": "#ed9393", "min_value": 0.0, "max_value": 100.0, "min_type": "num", "max_type": "num"},
-        )
 
         # Autofilter and finalize
-        worksheet.autofilter(f"A1:BA{num_rows}")
+        last_col = xl_col_to_name(max(len(results_df.columns) - 1, 52))
+        worksheet.autofilter(f"A1:{last_col}{num_rows}")
         workbook.close()
         if log_object:
             log_object.info("Final Excel report created successfully")
@@ -634,8 +603,6 @@ def create_final_visual(
     """
     try:
         isfinder_file = os.path.join(bofasa_prep_dir, 'Sample_IS_Element_Proteins.txt')
-        plasmid_file = os.path.join(bofasa_prep_dir, 'Sample_Plasmid_Proteins.txt')
-        phage_file = os.path.join(bofasa_prep_dir, 'Sample_Phage_Proteins.txt')
 
         mge_set = set([])
 
@@ -645,26 +612,18 @@ def create_final_visual(
                     line = line.strip()
                     ls = line.split('\t')
                     mge_set.add(ls[1])
-        
-        if os.path.isfile(plasmid_file):
-            with open(plasmid_file) as opf:
-                for line in opf:
-                    line = line.strip()
-                    ls = line.split('\t')
-                    mge_set.add(ls[1])
-        
-        if os.path.isfile(phage_file):
-            with open(phage_file) as opf:
-                for line in opf:
-                    line = line.strip()
-                    ls = line.split('\t')
-                    mge_set.add(ls[1])
-            
+
+        mge_type_proteins, _ = load_mge_protein_annotations(bofasa_prep_dir)
+        for type_proteins in mge_type_proteins.values():
+            mge_set.update(type_proteins)
+
+        mge_legend = 'Majority of protein instances homologous to IS-element or on ' + ' or '.join(MGE_TYPES)
+
         tmp_file_header = [
-            'OG', 
-            'Number of protein in OG', 
-            'Context conservation score', 
-            'Majority of protein instances homologous to IS-element or on plasmid or phage'
+            'OG',
+            'Number of protein in OG',
+            'Context conservation score',
+            mge_legend
         ]
         outf_handle = open(tmp_result_file, 'w')
         outf_handle.write('\t'.join(tmp_file_header) + '\n')
@@ -692,7 +651,7 @@ def create_final_visual(
             simple_df, 
             x="Number of protein in OG", 
             y="Context conservation score",
-            color="Majority of protein instances homologous to IS-element or on plasmid or phage", 
+            color=mge_legend,
             color_discrete_map={"No": "grey", "Yes": "red"},
             opacity=0.4,
             marginal_x="histogram", 
@@ -710,14 +669,12 @@ def determine_phages_and_plasmids(
     sample_wgs: Dict[str, str],
     sample_beds: Dict[str, str],
     genomad_dir: str,
-    phage_protein_listing_file: str,
-    plasmid_protein_listing_file: str,
     log_object: Any,
     threads: int = 1,
     genome_splits: int = config.DEFAULT_GENOMAD_SPLITS,
-) -> None:
+) -> List[MGERegion]:
     """
-    Determine phages and plasmids using genomad.
+    Determine phages and plasmids using geNomad.
 
     Parameters:
     -----------
@@ -727,10 +684,6 @@ def determine_phages_and_plasmids(
         Dictionary mapping sample names to BED coordinate file paths
     genomad_dir : str
         Directory for genomad output
-    phage_protein_listing_file : str
-        Output file for phage protein listings
-    plasmid_protein_listing_file : str
-        Output file for plasmid protein listings
     log_object : Any
         Logger object
     threads : int, default=1
@@ -738,6 +691,13 @@ def determine_phages_and_plasmids(
     genome_splits : int, default=config.DEFAULT_GENOMAD_SPLITS (8)
         Number of chunks geNomad splits its database into (geNomad --splits);
         more splits lower memory usage at the cost of speed
+
+    Returns:
+    --------
+    List[MGERegion]
+        Plasmid and phage regions identified by geNomad across all samples (labelled
+        'plasmid' and 'phage'), used to list MGE proteins and, with -emg, to extract
+        MGEs as separate genomes.
     """
     try:
         # Get genomad database path
@@ -761,750 +721,45 @@ def determine_phages_and_plasmids(
         
         if not genomad_db_path or not os.path.isdir(genomad_db_path):
             raise FileNotFoundError(f"geNomad database not found: {genomad_db_path}")
-        
-        # geNomad expects the database path to be the actual database directory
-        # The path from database_location_paths.txt is already correct
         genomad_db_dir = genomad_db_path
-        if not os.path.isdir(genomad_db_dir):
-            raise FileNotFoundError(f"geNomad database directory not found: {genomad_db_dir}")
         
         # Create output directory
         setup_ready_directory([genomad_dir], overwrite_mode="overwrite")
-        
-        # Open output files
-        with open(phage_protein_listing_file, 'w') as phpf_handle, open(plasmid_protein_listing_file, 'w') as plpf_handle:
+
+        regions: List[MGERegion] = []
+        for sample in sample_wgs:
+            input_genome = sample_wgs[sample]
+            genomad_results = os.path.join(genomad_dir, sample)
             
-            # Process each sample
-            for sample in sample_wgs:
-                input_genome = sample_wgs[sample]
-                genomad_results = os.path.join(genomad_dir, sample)
-                
-                # Run genomad
-                # Build base command
-                genomad_cmd = ['genomad', 'end-to-end', '--cleanup']
-                
-                # On macOS, disable neural network classification to avoid TensorFlow crashes
-                # (especially on Apple Silicon). On Linux, neural network classification works fine.
-                if platform.system() == 'Darwin':
-                    genomad_cmd.append('--disable-nn-classification')
-                
-                # Add remaining parameters
-                genomad_cmd.extend([
-                    '--threads', str(threads), '--splits', str(genome_splits), 
-                    input_genome, genomad_results, genomad_db_dir
-                ])
-                
-                try:
-                    run_cmd(genomad_cmd, log_object, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-                except subprocess.CalledProcessError as e:
-                    log_object.error(f"geNomad failed with unknown error for sample {sample}")
-                    log_object.error(f"Command: {' '.join(genomad_cmd)}")
-                    log_object.error(f"Full error output: {e.output}")
-                    sys.stderr.write(f"geNomad output for sample {sample}:\n{e.output}\n")
-                    raise RuntimeError(f"geNomad failed with unknown error for sample {sample}")
-                
-                # Extract phage and plasmid proteins
-                extract_mge_proteins(
-                    genomad_results, sample_beds[sample], sample,
-                    phage_protein_listing_file, plasmid_protein_listing_file,
-                    log_object
-                )
+            genomad_cmd = ['genomad', 'end-to-end', '--cleanup']
+            
+            # On macOS, disable neural network classification to avoid TensorFlow crashes
+            # (especially on Apple Silicon). On Linux, neural network classification works fine.
+            if platform.system() == 'Darwin':
+                genomad_cmd.append('--disable-nn-classification')
+            
+            genomad_cmd.extend([
+                '--threads', str(threads), '--splits', str(genome_splits), 
+                input_genome, genomad_results, genomad_db_dir
+            ])
+            
+            try:
+                run_cmd(genomad_cmd, log_object, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            except subprocess.CalledProcessError as e:
+                log_object.error(f"geNomad failed with unknown error for sample {sample}")
+                log_object.error(f"Command: {' '.join(genomad_cmd)}")
+                log_object.error(f"Full error output: {e.output}")
+                sys.stderr.write(f"geNomad output for sample {sample}:\n{e.output}\n")
+                raise RuntimeError(f"geNomad failed with unknown error for sample {sample}")
+            
+            regions.extend(load_genomad_mge_regions(genomad_results, sample))
         
         log_object.info("Phage and plasmid determination completed")
+        return regions
 
     except Exception as e:
         log_object.error("Error determining phages and plasmids")
         log_object.error(str(e))
-        log_object.error(traceback.format_exc())
-        raise
-
-
-def extract_mge_proteins(
-    genomad_results: str,
-    bed_file: str,
-    sample_name: str,
-    phage_protein_listing_file: str,
-    plasmid_protein_listing_file: str,
-    log_object: Any,
-) -> None:
-    """
-    Extract mobile genetic element proteins from genomad results.
-
-    Parameters:
-    -----------
-    genomad_results : str
-        Directory containing genomad results for this sample
-    bed_file : str
-        BED coordinate file
-    sample_name : str
-        Name of the sample
-    phage_protein_listing_file : str
-        Output file for phage proteins
-    plasmid_protein_listing_file : str
-        Output file for plasmid proteins
-    log_object : Any
-        Logger object
-    """
-    try:
-        # Find genomad output files
-        prophage_coords_tsv = None
-        plasmid_coords_tsv = None
-        
-        for subdir, dirs, files in os.walk(genomad_results):
-            for file in files:
-                filepath = os.path.join(subdir, file)
-                if filepath.endswith("_plasmid_summary.tsv"):
-                    plasmid_coords_tsv = filepath
-                elif filepath.endswith("_virus_summary.tsv"):
-                    prophage_coords_tsv = filepath
-        
-        if not prophage_coords_tsv or not os.path.isfile(prophage_coords_tsv):
-            raise FileNotFoundError(f"geNomad virus summary file not found for {sample_name}")
-        if not plasmid_coords_tsv or not os.path.isfile(plasmid_coords_tsv):
-            raise FileNotFoundError(f"geNomad plasmid summary file not found for {sample_name}")
-        
-        # Parse phage coordinates
-        full_phage_scaffs = set([])
-        phage_coords = defaultdict(set)
-        with open(prophage_coords_tsv) as opaf:
-            for i, line in enumerate(opaf):
-                if i == 0:  # Skip header
-                    continue
-                line = line.strip()
-                ls = line.split('\t')
-                if ls[3] == 'NA':
-                    scaffold = ls[0]
-                    full_phage_scaffs.add(scaffold)
-                else:
-                    scaffold = '|'.join(ls[0].split('|')[:-1])
-                    start = int(ls[3].split('-')[0])
-                    end = int(ls[3].split('-')[1])
-                    for pos in range(start, end+1):
-                        phage_coords[scaffold].add(pos)
-        
-        # Parse plasmid coordinates
-        full_plasmid_scaffs = set([])
-        with open(plasmid_coords_tsv) as opaf:
-            for i, line in enumerate(opaf):
-                if i == 0:  # Skip header
-                    continue
-                line = line.strip()
-                ls = line.split('\t')
-                scaffold = ls[0]
-                full_plasmid_scaffs.add(scaffold)
-        
-        # Process BED file and identify MGE proteins
-        with open(bed_file) as obf:
-            for line in obf:
-                line = line.strip()
-                ls = line.split('\t')
-                scaffold = ls[0]
-                start = int(ls[1])
-                end = int(ls[2])
-                protein_id = ls[3]
-                
-                # Check if protein is in phage region
-                is_phage = False
-                if scaffold in full_phage_scaffs:
-                    is_phage = True
-                else:
-                    for pos in range(start, end+1):
-                        if pos in phage_coords[scaffold]:
-                            is_phage = True
-                            break
-                
-                # Check if protein is in plasmid region
-                is_plasmid = scaffold in full_plasmid_scaffs
-                
-                # Write to appropriate output files
-                if is_phage:
-                    with open(phage_protein_listing_file, 'a') as phpf_handle:
-                        phpf_handle.write(f"{sample_name}\t{protein_id}\n")
-                
-                if is_plasmid:
-                    with open(plasmid_protein_listing_file, 'a') as plpf_handle:
-                        plpf_handle.write(f"{sample_name}\t{protein_id}\n")
-        
-        log_object.debug(f"Extracted MGE proteins for {sample_name}")
-        
-    except Exception as e:
-        log_object.error(f"Error extracting MGE proteins for {sample_name}: {str(e)}")
-        raise
-
-
-def extract_mge_genome_sequences(
-    genomad_dir: str,
-    sample_wgs: Dict[str, str],
-    output_dir: str,
-    log_object: Any,
-) -> Dict[str, Dict[str, str]]:
-    """
-    Extract plasmid and phage genome sequences from genomad results as separate genome files.
-    
-    Parameters:
-    -----------
-    genomad_dir : str
-        Directory containing genomad results
-    sample_wgs : Dict[str, str]
-        Dictionary mapping sample names to genome file paths
-    output_dir : str
-        Output directory for extracted MGE genomes
-    log_object : Any
-        Logger object
-        
-    Returns:
-    --------
-    Dict[str, Dict[str, str]]
-        Dictionary with keys 'plasmids' and 'phages', each containing a dict mapping
-        MGE identifiers to their FASTA file paths
-    """
-    from Bio import SeqIO
-    import os
-    
-    try:
-        mge_genomes = {
-            'plasmids': {},
-            'phages': {}
-        }
-        
-        # Create output directories
-        plasmid_genomes_dir = os.path.join(output_dir, "Extracted_Plasmid_Genomes/")
-        phage_genomes_dir = os.path.join(output_dir, "Extracted_Phage_Genomes/")
-        setup_ready_directory([plasmid_genomes_dir, phage_genomes_dir], overwrite_mode="overwrite")
-        
-        msg = "Extracting plasmid and phage genome sequences from geNomad results..."
-        log_object.info(msg)
-        
-        total_plasmids = 0
-        total_phages = 0
-        
-        # Process each sample
-        for sample in sample_wgs:
-            genomad_results = os.path.join(genomad_dir, sample)
-            
-            if not os.path.isdir(genomad_results):
-                log_object.warning(f"geNomad results directory not found for {sample}: {genomad_results}")
-                continue
-            
-            # Find genomad output files
-            prophage_summary_tsv = None
-            plasmid_summary_tsv = None
-            plasmid_fasta = None
-            virus_fasta = None
-            
-            for subdir, dirs, files in os.walk(genomad_results):
-                for file in files:
-                    filepath = os.path.join(subdir, file)
-                    if filepath.endswith("_plasmid_summary.tsv"):
-                        plasmid_summary_tsv = filepath
-                    elif filepath.endswith("_virus_summary.tsv"):
-                        prophage_summary_tsv = filepath
-                    elif filepath.endswith("_plasmid.fna"):
-                        plasmid_fasta = filepath
-                    elif filepath.endswith("_virus.fna"):
-                        virus_fasta = filepath
-            
-            # Extract plasmids
-            if plasmid_summary_tsv and plasmid_fasta and os.path.isfile(plasmid_fasta):
-                try:
-                    plasmid_count = 0
-                    with open(plasmid_fasta, 'r') as handle:
-                        for record in SeqIO.parse(handle, 'fasta'):
-                            # Create unique identifier for this plasmid
-                            plasmid_id = f"{sample}_plasmid_{plasmid_count + 1}"
-                            output_file = os.path.join(plasmid_genomes_dir, f"{plasmid_id}.fna")
-                            
-                            # Write plasmid sequence
-                            with open(output_file, 'w') as out_handle:
-                                out_handle.write(f">{plasmid_id} {record.description}\n")
-                                out_handle.write(f"{str(record.seq)}\n")
-                            
-                            mge_genomes['plasmids'][plasmid_id] = output_file
-                            plasmid_count += 1
-                            total_plasmids += 1
-                    
-                    if plasmid_count > 0:
-                        log_object.info(f"Extracted {plasmid_count} plasmid(s) from {sample}")
-                except Exception as e:
-                    log_object.warning(f"Could not extract plasmids from {sample}: {str(e)}")
-            
-            # Extract phages/viruses
-            if prophage_summary_tsv and virus_fasta and os.path.isfile(virus_fasta):
-                try:
-                    phage_count = 0
-                    with open(virus_fasta, 'r') as handle:
-                        for record in SeqIO.parse(handle, 'fasta'):
-                            # Create unique identifier for this phage
-                            phage_id = f"{sample}_phage_{phage_count + 1}"
-                            output_file = os.path.join(phage_genomes_dir, f"{phage_id}.fna")
-                            
-                            # Write phage sequence
-                            with open(output_file, 'w') as out_handle:
-                                out_handle.write(f">{phage_id} {record.description}\n")
-                                out_handle.write(f"{str(record.seq)}\n")
-                            
-                            mge_genomes['phages'][phage_id] = output_file
-                            phage_count += 1
-                            total_phages += 1
-                    
-                    if phage_count > 0:
-                        log_object.info(f"Extracted {phage_count} phage(s) from {sample}")
-                except Exception as e:
-                    log_object.warning(f"Could not extract phages from {sample}: {str(e)}")
-        
-        msg = f"Extraction complete: {total_plasmids} plasmids and {total_phages} phages extracted as separate genomes"
-        log_object.info(msg)
-        
-        return mge_genomes
-        
-    except Exception as e:
-        log_object.error(f"Error extracting MGE genome sequences: {str(e)}")
-        log_object.error(traceback.format_exc())
-        raise
-
-
-def extract_mge_annotations_from_parent_genomes(
-    genomad_dir: str,
-    sample_wgs: Dict[str, str],
-    sample_proteomes: Dict[str, str],
-    sample_beds: Dict[str, str],
-    output_dir: str,
-    log_object: Any,
-) -> Dict[str, Dict[str, str]]:
-    """
-    Extract gene annotations for MGEs from their parent genomes and remove them from parent files.
-    
-    This function extracts phage and plasmid sequences along with their gene annotations
-    from the parent genome's existing gene calls, avoiding the need to re-run gene calling
-    on small MGE sequences which often fail due to size constraints.
-    
-    IMPORTANT: This function also filters out MGE genes from the parent genome files to
-    avoid double-counting when MGEs are treated as separate entities.
-    
-    Parameters:
-    -----------
-    genomad_dir : str
-        Directory containing genomad results
-    sample_wgs : Dict[str, str]
-        Dictionary mapping sample names to genome file paths
-    sample_proteomes : Dict[str, str]
-        Dictionary mapping sample names to proteome file paths
-    sample_beds : Dict[str, str]
-        Dictionary mapping sample names to BED coordinate file paths
-    output_dir : str
-        Output directory for extracted MGE genomes and annotations
-    log_object : Any
-        Logger object
-        
-    Returns:
-    --------
-    Dict[str, Dict[str, str]]
-        Dictionary with keys 'mge_wgs', 'mge_proteomes', 'mge_beds' containing paths to
-        MGE genome, proteome, and BED files
-    """
-    from Bio import SeqIO
-    import os
-    
-    try:
-        mge_data = {
-            'mge_wgs': {},
-            'mge_proteomes': {},
-            'mge_beds': {}
-        }
-        
-        # Create output directories
-        plasmid_genomes_dir = os.path.join(output_dir, "Extracted_Plasmid_Genomes/")
-        phage_genomes_dir = os.path.join(output_dir, "Extracted_Phage_Genomes/")
-        setup_ready_directory([plasmid_genomes_dir, phage_genomes_dir], overwrite_mode="overwrite")
-        
-        # Also create directories in Genome_Processing
-        gp_dir = os.path.join(output_dir, "Genome_Processing/")
-        wgs_dir = os.path.join(gp_dir, "Genomes/")
-        faa_dir = os.path.join(gp_dir, "Proteomes/")
-        bed_dir = os.path.join(gp_dir, "BEDs/")
-        # Untouched copies of parent proteome/BED files made before MGE genes are filtered
-        # out of them in place - used on reruns so an interrupted run does not lose MGE genes.
-        pre_filter_dir = os.path.join(gp_dir, "Pre_MGE_Filtering_Backups/")
-        os.makedirs(pre_filter_dir, exist_ok=True)
-        
-        msg = "Extracting plasmid and phage sequences with annotations from parent genomes..."
-        log_object.info(msg)
-        
-        total_plasmids = 0
-        total_phages = 0
-        
-        # Track MGE genes per sample for filtering parent genomes
-        sample_mge_genes = {}  # sample -> set of gene_ids that belong to MGEs
-        
-        # Process each sample
-        for sample in sample_wgs:
-            genomad_results = os.path.join(genomad_dir, sample)
-            
-            if not os.path.isdir(genomad_results):
-                log_object.warning(f"geNomad results directory not found for {sample}: {genomad_results}")
-                continue
-            
-            # Initialize MGE gene tracking for this sample
-            sample_mge_genes[sample] = set()
-            
-            # Get parent genome files
-            # Note: sample_proteomes and sample_beds already contain full paths
-            parent_proteome = sample_proteomes[sample]
-            parent_bed = sample_beds[sample]
-            # Read from the unfiltered backups if a previous (interrupted) run already filtered the parents
-            backup_proteome = os.path.join(pre_filter_dir, os.path.basename(parent_proteome))
-            backup_bed = os.path.join(pre_filter_dir, os.path.basename(parent_bed))
-            if os.path.isfile(backup_proteome) and os.path.isfile(backup_bed):
-                log_object.info(f"Using unfiltered backup parent proteome/BED files for {sample}")
-                parent_proteome = backup_proteome
-                parent_bed = backup_bed
-            
-            if not os.path.isfile(parent_proteome) or not os.path.isfile(parent_bed):
-                log_object.warning(f"Parent genome annotations not found for {sample}")
-                log_object.warning(f"  Proteome path: {parent_proteome}")
-                log_object.warning(f"  BED path: {parent_bed}")
-                continue
-            
-            # Load parent genome proteins
-            parent_proteins = {}
-            with open(parent_proteome, 'r') as handle:
-                for record in SeqIO.parse(handle, 'fasta'):
-                    parent_proteins[record.id] = record
-            
-            # Load parent genome gene coordinates
-            parent_genes = {}  # gene_id -> (scaffold, start, end, score, strand)
-            with open(parent_bed) as obf:
-                for line in obf:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    ls = line.split('\t')
-                    scaffold = ls[0]
-                    start = int(ls[1])
-                    end = int(ls[2])
-                    gene_id = ls[3]
-                    score = ls[4] if len(ls) > 4 else '1'
-                    strand = ls[5] if len(ls) > 5 else '+'
-                    parent_genes[gene_id] = (scaffold, start, end, score, strand)
-            
-            # Find genomad output files
-            plasmid_fasta = None
-            virus_fasta = None
-            
-            for subdir, dirs, files in os.walk(genomad_results):
-                for file in files:
-                    filepath = os.path.join(subdir, file)
-                    if filepath.endswith("_plasmid.fna"):
-                        plasmid_fasta = filepath
-                    elif filepath.endswith("_virus.fna"):
-                        virus_fasta = filepath
-            
-            # Process plasmids
-            if plasmid_fasta and os.path.isfile(plasmid_fasta):
-                try:
-                    plasmid_count = 0
-                    with open(plasmid_fasta, 'r') as handle:
-                        for record in SeqIO.parse(handle, 'fasta'):
-                            plasmid_id = f"{sample}_plasmid_{plasmid_count + 1}"
-                            seq_name = record.id
-                            
-                            # Write plasmid genome sequence
-                            output_fna = os.path.join(wgs_dir, f"{plasmid_id}.fna")
-                            with open(output_fna, 'w') as out_handle:
-                                out_handle.write(f">{plasmid_id} {record.description}\n")
-                                out_handle.write(f"{str(record.seq)}\n")
-                            
-                            # Extract genes for this plasmid
-                            plasmid_genes = []
-                            for gene_id, (gene_scaffold, gene_start, gene_end, gene_score, gene_strand) in parent_genes.items():
-                                if gene_scaffold == seq_name:
-                                    plasmid_genes.append(gene_id)
-                                    # Track that this gene belongs to an MGE
-                                    sample_mge_genes[sample].add(gene_id)
-                            
-                            # Debug: warn if no genes found
-                            if len(plasmid_genes) == 0:
-                                log_object.warning(f"No genes found for plasmid {plasmid_id} (scaffold: {seq_name})")
-                                log_object.warning(f"  Available scaffolds in parent BED: {list(set([g[0] for g in parent_genes.values()]))[:10]}")
-                                log_object.warning(f"  This may indicate a scaffold name mismatch between geNomad output and parent genome")
-                                # Skip creating empty files
-                                continue
-                            
-                            # Write proteome and BED files
-                            output_faa = os.path.join(faa_dir, f"{plasmid_id}.faa")
-                            output_bed = os.path.join(bed_dir, f"{plasmid_id}.bed")
-                            
-                            with open(output_faa, 'w') as faa_handle:
-                                for gene_id in plasmid_genes:
-                                    if gene_id in parent_proteins:
-                                        prot_record = parent_proteins[gene_id]
-                                        faa_handle.write(f">{prot_record.id} {prot_record.description}\n")
-                                        faa_handle.write(f"{str(prot_record.seq)}\n")
-                            
-                            with open(output_bed, 'w') as bed_handle:
-                                for gene_id in plasmid_genes:
-                                    if gene_id in parent_genes:
-                                        gene_scaffold, gene_start, gene_end, gene_score, gene_strand = parent_genes[gene_id]
-                                        bed_handle.write(f"{gene_scaffold}\t{gene_start}\t{gene_end}\t{gene_id}\t{gene_score}\t{gene_strand}\n")
-                            
-                            # Track MGE data with absolute paths
-                            mge_data['mge_wgs'][plasmid_id] = os.path.join(output_dir, "Genome_Processing/Genomes", f"{plasmid_id}.fna")
-                            mge_data['mge_proteomes'][plasmid_id] = os.path.join(output_dir, "Genome_Processing/Proteomes", f"{plasmid_id}.faa")
-                            mge_data['mge_beds'][plasmid_id] = os.path.join(output_dir, "Genome_Processing/BEDs", f"{plasmid_id}.bed")
-                            
-                            plasmid_count += 1
-                            total_plasmids += 1
-                    
-                    if plasmid_count > 0:
-                        log_object.info(f"Extracted {plasmid_count} plasmid(s) from {sample}")
-                except Exception as e:
-                    log_object.warning(f"Could not extract plasmids from {sample}: {str(e)}")
-                    log_object.warning(traceback.format_exc())
-            
-            # Process phages/viruses
-            if virus_fasta and os.path.isfile(virus_fasta):
-                try:
-                    phage_count = 0
-                    with open(virus_fasta, 'r') as handle:
-                        for record in SeqIO.parse(handle, 'fasta'):
-                            phage_id = f"{sample}_phage_{phage_count + 1}"
-                            seq_name = record.id
-                            
-                            # Write phage genome sequence
-                            output_fna = os.path.join(wgs_dir, f"{phage_id}.fna")
-                            with open(output_fna, 'w') as out_handle:
-                                out_handle.write(f">{phage_id} {record.description}\n")
-                                out_handle.write(f"{str(record.seq)}\n")
-                            
-                            # Parse coordinates from geNomad FASTA header
-                            # geNomad provirus format: scaffold|provirus_START_END
-                            # geNomad full virus format: scaffold_name
-                            if '|provirus_' in seq_name:
-                                # Provirus - extract scaffold and coordinates
-                                scaffold = '|'.join(seq_name.split('|')[:-1])
-                                coord_part = seq_name.split('|')[-1].replace('provirus_', '')
-                                coord_parts = coord_part.split('_')
-                                v_start = int(coord_parts[0])
-                                v_end = int(coord_parts[1])
-                            else:
-                                # Full viral scaffold (not a provirus)
-                                scaffold = seq_name
-                                v_start = None
-                                v_end = None
-                            
-                            # Extract genes for this phage
-                            phage_genes = []
-                            for gene_id, (gene_scaffold, gene_start, gene_end, gene_score, gene_strand) in parent_genes.items():
-                                if gene_scaffold == scaffold:
-                                    # If we have specific coordinates, check overlap
-                                    if v_start is not None and v_end is not None:
-                                        # Gene overlaps if it starts or ends within the virus region
-                                        if (v_start <= gene_start <= v_end) or (v_start <= gene_end <= v_end):
-                                            phage_genes.append(gene_id)
-                                            # Track that this gene belongs to an MGE
-                                            sample_mge_genes[sample].add(gene_id)
-                                    else:
-                                        # Full scaffold - include all genes from that scaffold
-                                        phage_genes.append(gene_id)
-                                        # Track that this gene belongs to an MGE
-                                        sample_mge_genes[sample].add(gene_id)
-                            
-                            # Debug: warn if no genes found
-                            if len(phage_genes) == 0:
-                                log_object.warning(f"No genes found for phage {phage_id}")
-                                log_object.warning(f"  geNomad sequence ID: {seq_name}")
-                                log_object.warning(f"  Parsed scaffold: {scaffold}")
-                                if v_start is not None:
-                                    log_object.warning(f"  Parsed coordinates: {v_start}-{v_end}")
-                                    # Count genes in this region
-                                    genes_in_region = 0
-                                    for gene_id, (gene_scaffold, gene_start, gene_end, gene_score, gene_strand) in parent_genes.items():
-                                        if gene_scaffold == scaffold:
-                                            if (v_start <= gene_start <= v_end) or (v_start <= gene_end <= v_end):
-                                                genes_in_region += 1
-                                    log_object.warning(f"  Genes found in region {v_start}-{v_end} on {scaffold}: {genes_in_region}")
-                                log_object.warning(f"  Available scaffolds in parent BED: {list(set([g[0] for g in parent_genes.values()]))[:10]}")
-                                # Skip creating empty files
-                                continue
-                            
-                            # Write proteome and BED files
-                            output_faa = os.path.join(faa_dir, f"{phage_id}.faa")
-                            output_bed = os.path.join(bed_dir, f"{phage_id}.bed")
-                            
-                            with open(output_faa, 'w') as faa_handle:
-                                for gene_id in phage_genes:
-                                    if gene_id in parent_proteins:
-                                        prot_record = parent_proteins[gene_id]
-                                        faa_handle.write(f">{prot_record.id} {prot_record.description}\n")
-                                        faa_handle.write(f"{str(prot_record.seq)}\n")
-                            
-                            with open(output_bed, 'w') as bed_handle:
-                                for gene_id in phage_genes:
-                                    if gene_id in parent_genes:
-                                        gene_scaffold, gene_start, gene_end, gene_score, gene_strand = parent_genes[gene_id]
-                                        bed_handle.write(f"{gene_scaffold}\t{gene_start}\t{gene_end}\t{gene_id}\t{gene_score}\t{gene_strand}\n")
-                            
-                            # Track MGE data with absolute paths
-                            mge_data['mge_wgs'][phage_id] = os.path.join(output_dir, "Genome_Processing/Genomes", f"{phage_id}.fna")
-                            mge_data['mge_proteomes'][phage_id] = os.path.join(output_dir, "Genome_Processing/Proteomes", f"{phage_id}.faa")
-                            mge_data['mge_beds'][phage_id] = os.path.join(output_dir, "Genome_Processing/BEDs", f"{phage_id}.bed")
-                            
-                            phage_count += 1
-                            total_phages += 1
-                    
-                    if phage_count > 0:
-                        log_object.info(f"Extracted {phage_count} phage(s) from {sample}")
-                except Exception as e:
-                    log_object.warning(f"Could not extract phages from {sample}: {str(e)}")
-                    log_object.warning(traceback.format_exc())
-        
-        msg = f"Extraction complete: {total_plasmids} plasmids and {total_phages} phages extracted with annotations from parent genomes"
-        log_object.info(msg)
-        
-        # Now filter MGE genes from parent genome files
-        log_object.info("Filtering MGE genes from parent genome files to avoid double-counting...")
-        total_filtered_genes = 0
-        
-        for sample, mge_gene_set in sample_mge_genes.items():
-            if len(mge_gene_set) == 0:
-                continue
-            
-            try:
-                # Note: sample_proteomes and sample_beds already contain full paths
-                parent_proteome = sample_proteomes[sample]
-                parent_bed = sample_beds[sample]
-                
-                if not os.path.isfile(parent_proteome) or not os.path.isfile(parent_bed):
-                    log_object.warning(f"Cannot filter parent genome for {sample}: files not found")
-                    continue
-                
-                # Keep untouched copies of the parent files before filtering them in place
-                backup_proteome = os.path.join(pre_filter_dir, os.path.basename(parent_proteome))
-                backup_bed = os.path.join(pre_filter_dir, os.path.basename(parent_bed))
-                if not (os.path.isfile(backup_proteome) and os.path.isfile(backup_bed)):
-                    for src, dst in [(parent_proteome, backup_proteome), (parent_bed, backup_bed)]:
-                        shutil.copyfile(src, dst + '.tmp')
-                        os.replace(dst + '.tmp', dst)
-                
-                # Read parent proteome (unfiltered backup) and filter out MGE genes
-                filtered_proteins = []
-                with open(backup_proteome, 'r') as handle:
-                    for record in SeqIO.parse(handle, 'fasta'):
-                        if record.id not in mge_gene_set:
-                            filtered_proteins.append(record)
-                
-                # Write filtered proteome (via temp file, then atomically replace)
-                with open(parent_proteome + '.tmp', 'w') as out_handle:
-                    SeqIO.write(filtered_proteins, out_handle, 'fasta')
-                os.replace(parent_proteome + '.tmp', parent_proteome)
-                
-                # Read parent BED (unfiltered backup) and filter out MGE genes
-                filtered_bed_lines = []
-                with open(backup_bed, 'r') as bed_handle:
-                    for line in bed_handle:
-                        line = line.strip()
-                        if not line:
-                            continue
-                        ls = line.split('\t')
-                        gene_id = ls[3]
-                        if gene_id not in mge_gene_set:
-                            filtered_bed_lines.append(line)
-                
-                # Write filtered BED file (via temp file, then atomically replace)
-                with open(parent_bed + '.tmp', 'w') as bed_handle:
-                    for line in filtered_bed_lines:
-                        bed_handle.write(line + '\n')
-                os.replace(parent_bed + '.tmp', parent_bed)
-                
-                genes_filtered = len(mge_gene_set)
-                total_filtered_genes += genes_filtered
-                log_object.info(f"Filtered {genes_filtered} MGE gene(s) from {sample}")
-                
-            except Exception as e:
-                log_object.warning(f"Could not filter MGE genes from {sample}: {str(e)}")
-                log_object.warning(traceback.format_exc())
-        
-        if total_filtered_genes > 0:
-            log_object.info(f"Total MGE genes filtered from parent genomes: {total_filtered_genes}")
-        
-        return mge_data
-        
-    except Exception as e:
-        log_object.error(f"Error extracting MGE annotations from parent genomes: {str(e)}")
-        log_object.error(traceback.format_exc())
-        raise
-
-
-def update_mge_protein_listings_from_proteomes(
-    output_dir: str,
-    phage_protein_listing_file: str,
-    plasmid_protein_listing_file: str,
-    log_object: Any,
-) -> None:
-    """
-    Update MGE protein listing files by reading extracted MGE proteome files.
-    
-    After MGE extraction, this reads all proteome files with _phage_ or _plasmid_
-    in their names and rewrites the listing files accordingly.
-    
-    Parameters:
-    -----------
-    output_dir : str
-        Output directory containing Genome_Processing/Proteomes/
-    phage_protein_listing_file : str
-        Path to Sample_Phage_Proteins.txt
-    plasmid_protein_listing_file : str
-        Path to Sample_Plasmid_Proteins.txt
-    log_object : Any
-        Logger object
-    """
-    from Bio import SeqIO
-    
-    try:
-        proteomes_dir = os.path.join(output_dir, "Genome_Processing/Proteomes/")
-        
-        if not os.path.isdir(proteomes_dir):
-            log_object.warning(f"Proteomes directory not found: {proteomes_dir}")
-            return
-        
-        # Collect phage proteins
-        phage_entries = []
-        plasmid_entries = []
-        
-        for filename in sorted(os.listdir(proteomes_dir)):
-            if not filename.endswith('.faa'):
-                continue
-            
-            sample_name = filename.replace('.faa', '')
-            proteome_path = os.path.join(proteomes_dir, filename)
-            
-            # Check if this is a phage or plasmid MGE
-            if '_phage_' in sample_name:
-                # Read all protein IDs from this phage proteome
-                with open(proteome_path, 'r') as handle:
-                    for record in SeqIO.parse(handle, 'fasta'):
-                        phage_entries.append(f"{sample_name}\t{record.id}\n")
-            
-            elif '_plasmid_' in sample_name:
-                # Read all protein IDs from this plasmid proteome
-                with open(proteome_path, 'r') as handle:
-                    for record in SeqIO.parse(handle, 'fasta'):
-                        plasmid_entries.append(f"{sample_name}\t{record.id}\n")
-        
-        # Rewrite phage listing file
-        if phage_entries:
-            with open(phage_protein_listing_file, 'w') as f:
-                f.writelines(phage_entries)
-            log_object.info(f"Updated {phage_protein_listing_file} with {len(phage_entries)} entries from extracted MGE proteomes")
-        
-        # Rewrite plasmid listing file
-        if plasmid_entries:
-            with open(plasmid_protein_listing_file, 'w') as f:
-                f.writelines(plasmid_entries)
-            log_object.info(f"Updated {plasmid_protein_listing_file} with {len(plasmid_entries)} entries from extracted MGE proteomes")
-    
-    except Exception as e:
-        log_object.error(f"Error updating MGE protein listings: {str(e)}")
         log_object.error(traceback.format_exc())
         raise
 
@@ -1672,7 +927,7 @@ def annotate_and_split_proteins_using_pfam(
     log_object : Any
         Logger object
     sample_is_mge : Set[str], optional
-        Set of sample names that are MGEs (plasmids/phages)
+        Set of sample names that are extracted MGE genomes (e.g. plasmids/phages)
     minimal_length : int, default=20
         Minimum length for protein domains
     threads : int, default=1
@@ -2065,7 +1320,7 @@ def integrate_mge_proteins_into_orthogroups(
     log_object: Any = None,
 ) -> None:
     """
-    Integrate MGE (phage/plasmid) proteins into ortholog groups via DIAMOND alignment.
+    Integrate MGE (e.g. phage/plasmid) proteins into ortholog groups via DIAMOND alignment.
     
     Strategy:
     1. Concatenate all MGE proteins into a single FASTA file
@@ -2079,7 +1334,7 @@ def integrate_mge_proteins_into_orthogroups(
     input_dir : str
         Directory containing all ccds.faa files (both bacterial genomes and MGEs)
     sample_is_mge : Set[str]
-        Set of sample names that are MGEs (plasmids/phages)
+        Set of sample names that are extracted MGE genomes (e.g. plasmids/phages)
     orthofinder_tsv_file : str
         Path to Orthogroups.tsv from OrthoFinder
     orthofinder_tsv_singletons_file : str

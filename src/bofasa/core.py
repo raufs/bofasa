@@ -1446,18 +1446,52 @@ def further_split_outlier_artifact_groups(
 
 def single_linkage_cluster(pairs, all_lts, paired_lts):
     """
-    Solution for single-linkage clustering taken from mimomu's response in the stackoverflow page:
+    Single-linkage clustering of the elements of pairs (lists), with the elements of
+    all_lts that are not in paired_lts appended as singletons.
+
+    Gives exactly the output (clusters, their order and the order of elements within
+    them) of the list-merging solution from mimomu's response in the stackoverflow page:
     https://stackoverflow.com/questions/4842613/merge-lists-that-share-common-elements?lq=1
+    which, for each element in turn, merges all lists containing it into a new list
+    (list(set(...)) of their concatenation) appended at the end. That version scans
+    and removes from the whole list for every element - O(n_elements * n_pairs) plus
+    O(n_pairs^2) removals - which took days for the millions of (repeated) pairs that
+    merge_back_dog_partitions can produce under some rootings. Here an element -> lists
+    index and per-list sequence numbers replace the scans, and repeated pairs are
+    dropped: a later copy of a list is always merged together with its first copy and
+    adds no new first occurrences to the concatenation, so neither the iteration order
+    of the sets built (which only depends on the order elements are first inserted) nor
+    the result changes.
     """
     try:
-        L = pairs
-        LL = set(itertools.chain.from_iterable(L))
-        for each in LL:
-            components = [x for x in L if each in x]
-            for i in components:
-                L.remove(i)
-            L += [list(set(itertools.chain.from_iterable(components)))]
+        items: Dict[int, list] = {}
+        elem_items: Dict[Any, Set[int]] = defaultdict(set)
+        seen = set()
+        for x in pairs:
+            key = tuple(x)
+            if key in seen:
+                continue
+            seen.add(key)
+            iid = len(items)
+            items[iid] = x
+            for e in x:
+                elem_items[e].add(iid)
+        next_id = len(items)
 
+        LL = set(itertools.chain.from_iterable(items.values()))
+        for each in LL:
+            comp_ids = sorted(elem_items[each])
+            components = [items.pop(i) for i in comp_ids]
+            for i, comp in zip(comp_ids, components):
+                for e in comp:
+                    elem_items[e].discard(i)
+            merged = list(set(itertools.chain.from_iterable(components)))
+            items[next_id] = merged
+            for e in merged:
+                elem_items[e].add(next_id)
+            next_id += 1
+
+        L = [items[i] for i in sorted(items)]
         for lt in all_lts:
             if not lt in paired_lts:
                 L.append([lt])

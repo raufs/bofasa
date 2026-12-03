@@ -44,6 +44,7 @@ from collections import defaultdict
 from rich_argparse import RawTextRichHelpFormatter
 
 from bofasa import utils
+from bofasa.mge import mge_sample_checker
 
 
 def create_parser():
@@ -117,8 +118,8 @@ Options for software supported include:
         '--exclude-mge-genomes',
         action='store_true',
         help='Exclude MGE (mobile genetic element) samples when determining single-copy core\n'
-             '(bofasa method only). Columns of Protein_Ortholog_Groups.tsv named\n'
-             '"<sample>_phage_N" or "<sample>_plasmid_N" are ignored and their proteins\n'
+             '(bofasa method only). Columns of Protein_Ortholog_Groups.tsv of MGE\n'
+             'genomes extracted by bofasa prep -emg (e.g. \"<sample>_phage_N\") are ignored and their proteins\n'
              'are not reported. Useful when bofasa prep was run with -emg flag.',
         required=False,
         default=False,
@@ -209,6 +210,7 @@ def extract_og_pairs():
 
     if method == 'bofasa':
         result_file = input_dir + '/Final_Results/Protein_Ortholog_Groups.tsv'
+        is_mge_sample = mge_sample_checker(input_dir)
         try:
             assert os.path.isfile(result_file)
         except Exception:
@@ -230,8 +232,7 @@ def extract_og_pairs():
                 if i == 0:
                     # Header line - determine which samples to include
                     for j, sample_name in enumerate(ls[1:], start=1):
-                        sample_name = '_'.join(sample_name.strip().split('_')[:-1])
-                        is_mge = (sample_name.endswith('_phage') or sample_name.endswith('_plasmid'))
+                        is_mge = is_mge_sample(sample_name)
                         
                         if exclude_mge_genomes and is_mge:
                             continue

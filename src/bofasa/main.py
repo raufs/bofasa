@@ -223,7 +223,9 @@ def create_main_parser() -> BofasaArgumentParser:
         "units which will serve as the basis for orthologroup inference\n"
         "downstream.\n\n"
         "Annotations for transposases and MGEs will also be performed using\n"
-        "sequences from the ISFinder database and geNomad.\n\n"
+        "sequences from the ISFinder database and, optionally, geNomad\n"
+        "(--run-genomad) or manually specified MGE coordinates\n"
+        "(--mge-coordinates).\n\n"
         "If Bakta or Prokka annotations are provided, please make sure\n"
         "such annotations were run using the \"--prefix\" argument as this\n"
         "will be important for parsing out sample names.\n\n"
@@ -238,7 +240,8 @@ def create_main_parser() -> BofasaArgumentParser:
         "Examples:\n"
         "  bofasa prep -i genome1.fasta genome2.fasta -o prepared_data\n"
         "  bofasa prep -i *.fasta -o prepared_data -c 8 --gene-calling-method prodigal\n"
-        "  bofasa prep -i *.fasta -o prepared_data --run-genomad --extract-mge-genomes"
+        "  bofasa prep -i *.fasta -o prepared_data --run-genomad --extract-mge-genomes\n"
+        "  bofasa prep -i *.fasta -o prepared_data --mge-coordinates mge_coords.tsv --extract-mge-genomes"
     )
 
     # Add run subcommand
@@ -533,6 +536,19 @@ def add_prep_arguments(parser: argparse.ArgumentParser) -> None:
         f"[Default is {config.DEFAULT_GENOMAD_SPLITS}].",
     )
     parser.add_argument(
+        "-mc",
+        "--mge-coordinates",
+        default=None,
+        help="Tab-delimited file with manually specified MGE coordinates - an alternative "
+        "to running geNomad (cannot be combined with --run-genomad). Five columns: "
+        "genome (sample name, FASTA/GenBank file name, or Prokka/Bakta directory name), "
+        "contig/record name, start, end (1-based, inclusive; NA for both marks the "
+        "entire contig), and the type of element: plasmid or phage (label ICEs and other "
+        "conjugative elements as plasmid). Like geNomad results, these are "
+        "used to annotate MGE proteins and, with --extract-mge-genomes, to extract MGEs "
+        "as separate genomes.",
+    )
+    parser.add_argument(
         "-x",
         "--ignore-upperbound-limit",
         action="store_true",
@@ -542,7 +558,10 @@ def add_prep_arguments(parser: argparse.ArgumentParser) -> None:
         "-emg",
         "--extract-mge-genomes",
         action="store_true",
-        help="Extract plasmids and phages identified by geNomad as separate genome files for downstream analysis.",
+        help="Extract MGEs identified by geNomad (plasmids and phages) or provided with "
+        "--mge-coordinates as separate genome files (named <genome>_plasmid_<N> or "
+        "<genome>_phage_<N>) for "
+        "downstream analysis. Requires --run-genomad or --mge-coordinates.",
     )
     parser.add_argument(
         "-y",
@@ -839,15 +858,16 @@ def run_bofasa_analysis(args: argparse.Namespace) -> None:
         # Validate input directory
         index_file = os.path.join(args.bofasa_prep_dir, "Info_on_Input_Genome_Files.txt")
         isfinder_file = os.path.join(args.bofasa_prep_dir, "Sample_IS_Element_Proteins.txt")
-        phage_file = os.path.join(args.bofasa_prep_dir, "Sample_Phage_Proteins.txt")
-        plasmid_file = os.path.join(args.bofasa_prep_dir, "Sample_Plasmid_Proteins.txt")
-        
+        from .mge import load_mge_protein_annotations, mge_samples_from_metadata, MGE_METADATA_FILE
+
         try:
             assert os.path.isdir(args.bofasa_prep_dir)
             assert os.path.isfile(index_file) and os.path.isfile(isfinder_file)
-            msg = 'geNomad was not run ...'
-            if os.path.isfile(phage_file) and os.path.isfile(plasmid_file):
-                msg = 'geNomad was successfully run on input genomes and will be used downstream ...'
+            _, mge_source = load_mge_protein_annotations(args.bofasa_prep_dir)
+            msg = 'No MGE annotation (geNomad or manually specified MGE coordinates) was performed ...'
+            if mge_source is not None:
+                msg = (f'MGE annotations (plasmid, phage) based on {mge_source} '
+                       'will be used downstream ...')
             if logger:
                 logger.info(msg)
             else:
@@ -873,16 +893,11 @@ def run_bofasa_analysis(args: argparse.Namespace) -> None:
             sys.stdout.write(msg + '\n')
         
         # Load MGE metadata to determine which samples are MGEs
-        mge_metadata_file = os.path.join(args.bofasa_prep_dir, "Sample_MGE_Metadata.txt")
-        sample_is_mge = set()
-        if os.path.exists(mge_metadata_file):
-            with open(mge_metadata_file) as mge_handle:
-                for i, line in enumerate(mge_handle):
-                    if i == 0:  # Skip header
-                        continue
-                    parts = line.strip().split('\t')
-                    if len(parts) == 2 and parts[1] == "True":
-                        sample_is_mge.add(parts[0])
+        mge_metadata_file = os.path.join(args.bofasa_prep_dir, MGE_METADATA_FILE)
+        sample_is_mge = mge_samples_from_metadata(mge_metadata_file)
+        # Keep a copy with the results so helper scripts can tell MGE columns apart
+        if os.path.isfile(mge_metadata_file):
+            shutil.copyfile(mge_metadata_file, os.path.join(findir, MGE_METADATA_FILE))
         
         # All files are in a common directory now
         all_fastas_dir = os.path.join(args.bofasa_prep_dir, "Domain_and_Interdomain_FASTAs/")
@@ -1004,7 +1019,7 @@ def run_bofasa_analysis(args: argparse.Namespace) -> None:
         mge_og_assignment_file = os.path.join(args.output_dir, "MGE_Orthogroup_Assignments.tsv")
         
         if not os.path.isfile(step1b_checkpoint_file):
-            msg = '\n--------------------\nStep 1b\n--------------------\nIntegrating MGE (phage/plasmid) proteins into ortholog groups.'
+            msg = '\n--------------------\nStep 1b\n--------------------\nIntegrating MGE proteins into ortholog groups.'
             if logger:
                 logger.info(msg)
             else:
@@ -1293,23 +1308,6 @@ def run_bofasa_analysis(args: argparse.Namespace) -> None:
         close_logger_object(logger)
 
 
-def _extracted_mge_ids(sample_ids) -> set:
-    """
-    Return the IDs among sample_ids that are MGE genomes extracted by prep Step 2a.5,
-    i.e. named '<parent>_plasmid_N' / '<parent>_phage_N' where <parent> is itself a sample.
-    """
-    import re
-    mge_name_pattern = re.compile(r'^(.+)_(plasmid|phage)_\d+$')
-    sample_ids = set(sample_ids)
-    parent_ids = set(s for s in sample_ids if not mge_name_pattern.match(s))
-    mge_ids = set()
-    for s in sample_ids:
-        match = mge_name_pattern.match(s)
-        if match and match.group(1) in parent_ids:
-            mge_ids.add(s)
-    return mge_ids
-
-
 def run_bofasa_prep(args: argparse.Namespace) -> None:
     """Run the bofasa preparation step."""
     # Import here to avoid circular imports and heavy dependencies
@@ -1344,11 +1342,59 @@ def run_bofasa_prep(args: argparse.Namespace) -> None:
         sys.stdout.write("Error: --genomad-splits must be at least 1.\n")
         sys.exit(1)
     
-    # Validate extract-mge-genomes requires run-genomad
-    if args.extract_mge_genomes and not args.run_genomad:
-        sys.stdout.write("Error: --extract-mge-genomes requires --run-genomad to be enabled.\n")
-        sys.stdout.write("Please add the --run-genomad flag to use --extract-mge-genomes.\n")
+    from .mge import (
+        MGE_TYPES, GENOMAD_SOURCE, COORDINATES_SOURCE, MGE_PROTEINS_FILE,
+        MGE_REGIONS_FILE, MGE_METADATA_FILE, build_sample_aliases, parse_mge_coordinates_file,
+        find_mge_like_sample_names, extracted_mge_ids, parse_extracted_mge_id
+    )
+
+    # MGE annotation: geNomad (-rg) or manually specified coordinates (-mc), not both
+    mge_coordinates_file = getattr(args, 'mge_coordinates', None)
+    if args.run_genomad and mge_coordinates_file:
+        sys.stdout.write("Error: --run-genomad and --mge-coordinates are alternatives - please provide only one of them.\n")
         sys.exit(1)
+
+    # Validate extract-mge-genomes requires an MGE annotation source
+    if args.extract_mge_genomes and not (args.run_genomad or mge_coordinates_file):
+        sys.stdout.write("Error: --extract-mge-genomes requires --run-genomad or --mge-coordinates.\n")
+        sys.stdout.write("Please add one of them to use --extract-mge-genomes.\n")
+        sys.exit(1)
+
+    sample_aliases = build_sample_aliases(input_genomes, annotation_dirs)
+    user_mge_regions = []
+    if mge_coordinates_file:
+        if not os.path.isfile(mge_coordinates_file):
+            sys.stdout.write(f"Error: MGE coordinates file not found: {mge_coordinates_file}\n")
+            sys.exit(1)
+        user_mge_regions, coord_errors = parse_mge_coordinates_file(mge_coordinates_file, sample_aliases)
+        if coord_errors:
+            sys.stdout.write(f"Error: issues found in the MGE coordinates file {mge_coordinates_file}:\n")
+            for err in coord_errors[:25]:
+                sys.stdout.write(f"  - {err}\n")
+            if len(coord_errors) > 25:
+                sys.stdout.write(f"  ... and {len(coord_errors) - 25} more\n")
+            sys.exit(1)
+
+    if args.run_genomad:
+        mge_source = GENOMAD_SOURCE
+    elif mge_coordinates_file:
+        mge_source = COORDINATES_SOURCE
+    else:
+        mge_source = None
+
+    # Sample names must not look like the names given to extracted MGE genomes
+    # ('<sample>_<plasmid|phage>_<N>')
+    if mge_source is not None:
+        mge_like_names = find_mge_like_sample_names(set(sample_aliases.values()))
+        if mge_like_names:
+            sys.stdout.write(
+                f"Error: the following sample names end in '_<{'|'.join(MGE_TYPES)}>_<number>', "
+                "which is reserved for MGE genomes extracted by bofasa:\n"
+            )
+            for name in mge_like_names:
+                sys.stdout.write(f"  - {name}\n")
+            sys.stdout.write("Please rename these genome files/annotation directories and rerun.\n")
+            sys.exit(1)
 
     sys.stdout.write("Checking bofasa database setup...\n")
     dbs_ok, dbs_message = check_bofasa_db_setup(require_genomad=args.run_genomad)
@@ -1443,6 +1489,7 @@ def run_bofasa_prep(args: argparse.Namespace) -> None:
                 args.meta_mode,
                 args.run_genomad,
                 args.genomad_splits,
+                mge_coordinates_file,
                 args.extract_mge_genomes,
                 args.ignore_upperbound_limit,
                 args.gene_calling_method,
@@ -1460,6 +1507,7 @@ def run_bofasa_prep(args: argparse.Namespace) -> None:
                 "Draft Mode?",
                 "Run geNomad?",
                 "geNomad Splits",
+                "MGE Coordinates File",
                 "Extract MGE Genomes?",
                 "Ignore Upperbound Genome Limit?",
                 "Gene Calling Method",
@@ -1489,7 +1537,7 @@ def run_bofasa_prep(args: argparse.Namespace) -> None:
         sample_wgs = {}
         sample_proteomes = {}
         sample_beds = {}
-        sample_is_mge = set()  # Track which samples are MGEs (plasmids/phages)
+        sample_is_mge = set()  # Track which samples are extracted MGE genomes
 
         if not os.path.isfile(step1_checkpoint_file):
             setup_ready_directory([gp_dir, faa_dir, bed_dir, wgs_dir], overwrite_mode="overwrite")
@@ -1674,7 +1722,7 @@ def run_bofasa_prep(args: argparse.Namespace) -> None:
             # particular partial files left by an interrupted Step 2a.5.
             if args.extract_mge_genomes:
                 all_ids = set(sample_wgs) | set(sample_proteomes) | set(sample_beds)
-                for mge_id in _extracted_mge_ids(all_ids):
+                for mge_id in extracted_mge_ids(all_ids):
                     sample_wgs.pop(mge_id, None)
                     sample_proteomes.pop(mge_id, None)
                     sample_beds.pop(mge_id, None)
@@ -1713,50 +1761,115 @@ def run_bofasa_prep(args: argparse.Namespace) -> None:
         for sample in sample_wgs:
             sample_wgs[sample] = os.path.join(args.output_dir, sample_wgs[sample])
 
-        # Step 2a: Running geNomad (if requested and genome files are available)
+        # Step 2a: Annotating MGEs - with geNomad (if requested and genome files are available)
+        # or from the manually specified MGE coordinates
+        from .mge import (
+            MGERegion, load_genomad_mge_regions, validate_mge_regions,
+            write_mge_regions_file, read_mge_regions_file, assign_proteins_to_mge_regions,
+            write_mge_protein_listing, read_mge_protein_listing, remap_mge_protein_entries,
+            extract_mge_genomes_from_regions, load_mge_sample_metadata
+        )
+
+        def _log_msg(msg, level='info'):
+            if logger:
+                getattr(logger, level)(msg)
+            else:
+                sys.stdout.write(msg + '\n')
+
         step2a_checkpoint_file = os.path.join(checkdir, "Step2a.txt")
-        if args.run_genomad and sample_wgs:
+        mge_regions_file = os.path.join(args.output_dir, MGE_REGIONS_FILE)
+        mge_protein_listing_file = os.path.join(args.output_dir, MGE_PROTEINS_FILE)
+        genomad_dir = os.path.join(args.output_dir, "geNomad_Annotations/")
+        sample_mge_info = {}  # extracted MGE sample -> (MGE type, parent sample)
+        run_mge_annotation = (args.run_genomad and bool(sample_wgs)) or bool(mge_coordinates_file)
+
+        if run_mge_annotation:
+            # The checkpoint records the MGE source; prep directories from earlier versions only
+            # contain 'DONE' and could only have been made with geNomad.
+            if os.path.isfile(step2a_checkpoint_file):
+                with open(step2a_checkpoint_file) as f:
+                    checkpoint_fields = f.read().strip().split('\t')
+                previous_source = checkpoint_fields[1] if len(checkpoint_fields) > 1 else GENOMAD_SOURCE
+                if previous_source != mge_source:
+                    _log_msg(
+                        f"Error: MGEs in {args.output_dir} were previously annotated using {previous_source}, "
+                        f"but this run uses {mge_source}. Please use a new output directory.", 'error'
+                    )
+                    sys.exit(1)
+
             if not os.path.isfile(step2a_checkpoint_file):
-                msg = '\n--------------------\nStep 2a\n--------------------\nRunning geNomad for phage and plasmid identification.'
-                if logger:
-                    logger.info(msg)
+                if args.run_genomad:
+                    _log_msg('\n--------------------\nStep 2a\n--------------------\nRunning geNomad for phage and plasmid identification.')
+                    mge_regions = determine_phages_and_plasmids(
+                        sample_wgs, sample_beds, genomad_dir, logger,
+                        threads=args.threads, genome_splits=args.genomad_splits
+                    )
                 else:
-                    sys.stdout.write(msg + '\n')
+                    _log_msg('\n--------------------\nStep 2a\n--------------------\nLoading manually specified MGE coordinates.')
+                    region_errors = validate_mge_regions(
+                        user_mge_regions, sample_wgs, sample_beds,
+                        require_no_overlaps=args.extract_mge_genomes
+                    )
+                    if region_errors:
+                        _log_msg(f"Error: issues found with MGE regions in {mge_coordinates_file}:", 'error')
+                        for err in region_errors[:25]:
+                            _log_msg(f"  - {err}", 'error')
+                        if len(region_errors) > 25:
+                            _log_msg(f"  ... and {len(region_errors) - 25} more", 'error')
+                        sys.exit(1)
+                    mge_regions = user_mge_regions
 
-                genomad_dir = os.path.join(args.output_dir, "geNomad_Annotations/")
-                setup_ready_directory([genomad_dir], overwrite_mode="overwrite")
-
-                phage_protein_listing_file = os.path.join(args.output_dir, "Sample_Phage_Proteins.txt")
-                plasmid_protein_listing_file = os.path.join(args.output_dir, "Sample_Plasmid_Proteins.txt")
-                
-                determine_phages_and_plasmids(
-                    sample_wgs, sample_beds, genomad_dir, 
-                    phage_protein_listing_file, plasmid_protein_listing_file, 
-                    logger, threads=args.threads,
-                    genome_splits=args.genomad_splits
+                write_mge_regions_file(mge_regions, mge_regions_file, mge_source)
+                mge_entries = assign_proteins_to_mge_regions(mge_regions, sample_beds)
+                write_mge_protein_listing(mge_entries, mge_protein_listing_file, mge_source)
+                type_summary = ', '.join(
+                    f"{sum(1 for r in mge_regions if r.mge_type == t)} {t} region(s) with "
+                    f"{sum(1 for e in mge_entries if e[2] == t)} protein(s)" for t in MGE_TYPES
                 )
-                
+                _log_msg(f"MGE annotation ({mge_source}): {type_summary}")
+
                 # Create Step 2a checkpoint
                 with open(step2a_checkpoint_file, 'w') as f:
-                    f.write("DONE")
+                    f.write(f"DONE\t{mge_source}")
             else:
-                msg = "Step 2a checkpoint found - skipping geNomad execution"
-                if logger:
-                    logger.info(msg)
+                _log_msg("Step 2a checkpoint found - skipping MGE annotation")
+                if os.path.isfile(mge_regions_file):
+                    mge_regions, _ = read_mge_regions_file(mge_regions_file)
+                    if mge_coordinates_file:
+                        previous = [(r.sample, r.contig, r.start, r.end, r.mge_type) for r in mge_regions]
+                        current = [(r.sample, r.contig, r.start, r.end, r.mge_type) for r in user_mge_regions]
+                        if previous != current:
+                            _log_msg(
+                                f"Error: the MGE coordinates in {mge_coordinates_file} differ from those used "
+                                f"previously for {args.output_dir}. Please use a new output directory.", 'error'
+                            )
+                            sys.exit(1)
+                elif args.run_genomad:
+                    # Prep directory from an earlier version: rebuild the regions from the geNomad results
+                    mge_regions = []
+                    for sample in sample_wgs:
+                        genomad_results = os.path.join(genomad_dir, sample)
+                        if os.path.isdir(genomad_results):
+                            mge_regions.extend(load_genomad_mge_regions(genomad_results, sample))
+                    write_mge_regions_file(mge_regions, mge_regions_file, mge_source)
                 else:
-                    sys.stdout.write(msg + '\n')
-            
+                    mge_regions = user_mge_regions
+                if not os.path.isfile(mge_protein_listing_file) and not os.path.isfile(os.path.join(checkdir, "Step2a5.txt")):
+                    # Older prep directory: list MGE proteins in the unified format, using the
+                    # unfiltered parent BEDs if an interrupted MGE extraction already filtered them
+                    backup_dir = os.path.join(args.output_dir, "Genome_Processing", "Pre_MGE_Filtering_Backups")
+                    unfiltered_beds = {}
+                    for sample, bed in sample_beds.items():
+                        backup_bed = os.path.join(backup_dir, os.path.basename(bed))
+                        unfiltered_beds[sample] = backup_bed if os.path.isfile(backup_bed) else bed
+                    mge_entries = assign_proteins_to_mge_regions(mge_regions, unfiltered_beds)
+                    write_mge_protein_listing(mge_entries, mge_protein_listing_file, mge_source)
+
             # Step 2a.5: Extract MGE genomes if requested
             if args.extract_mge_genomes:
                 step2a5_checkpoint_file = os.path.join(checkdir, "Step2a5.txt")
                 if not os.path.isfile(step2a5_checkpoint_file):
-                    msg = '\n--------------------\nStep 2a.5\n--------------------\nExtracting plasmid and phage genomes as separate entities.'
-                    if logger:
-                        logger.info(msg)
-                    else:
-                        sys.stdout.write(msg + '\n')
-                    
-                    genomad_dir = os.path.join(args.output_dir, "geNomad_Annotations/")
+                    _log_msg('\n--------------------\nStep 2a.5\n--------------------\nExtracting MGEs (' + ', '.join(MGE_TYPES) + ') as separate genomes.')
 
                     # Remove MGE files left by an interrupted earlier Step 2a.5 so that a
                     # partial set cannot linger alongside the freshly extracted one.
@@ -1766,7 +1879,7 @@ def run_bofasa_prep(args: argparse.Namespace) -> None:
                         sub_dir = os.path.join(gp_dir_mge, sub)
                         if os.path.isdir(sub_dir):
                             leftover_ids.update(f[:-len(ext)] for f in sorted(os.listdir(sub_dir)) if f.endswith(ext))
-                    leftover_mges = _extracted_mge_ids(leftover_ids | set(sample_wgs))
+                    leftover_mges = extracted_mge_ids(leftover_ids | set(sample_wgs))
                     for mge_id in leftover_mges:
                         for sub, ext in [("Genomes", ".fna"), ("Proteomes", ".faa"), ("BEDs", ".bed")]:
                             leftover_file = os.path.join(gp_dir_mge, sub, mge_id + ext)
@@ -1776,78 +1889,49 @@ def run_bofasa_prep(args: argparse.Namespace) -> None:
                         sample_proteomes.pop(mge_id, None)
                         sample_beds.pop(mge_id, None)
                     if leftover_mges:
-                        msg = f'Removed files of {len(leftover_mges)} MGE genomes left by an interrupted previous run'
-                        if logger:
-                            logger.info(msg)
-                        else:
-                            sys.stdout.write(msg + '\n')
+                        _log_msg(f'Removed files of {len(leftover_mges)} MGE genomes left by an interrupted previous run')
 
                     # Extract MGE genomes with annotations from parent genomes
                     # This avoids re-running gene calling on small MGE sequences
-                    from .analysis import extract_mge_annotations_from_parent_genomes, update_mge_protein_listings_from_proteomes
-                    mge_data = extract_mge_annotations_from_parent_genomes(
-                        genomad_dir, sample_wgs, sample_proteomes, sample_beds, 
+                    mge_data = extract_mge_genomes_from_regions(
+                        mge_regions, sample_wgs, sample_proteomes, sample_beds,
                         args.output_dir, logger
                     )
-                    
+
                     # Add MGE genomes to sample tracking (skip empty proteome files)
                     num_mges = len(mge_data['mge_wgs'])
                     num_skipped = 0
-                    if num_mges > 0:
-                        for mge_id in mge_data['mge_wgs']:
-                            proteome_file = mge_data['mge_proteomes'][mge_id]
-                            # Only add if proteome file is not empty
-                            if os.path.isfile(proteome_file) and os.path.getsize(proteome_file) > 0:
-                                sample_wgs[mge_id] = mge_data['mge_wgs'][mge_id]
-                                sample_proteomes[mge_id] = proteome_file
-                                sample_beds[mge_id] = mge_data['mge_beds'][mge_id]
-                                sample_is_mge.add(mge_id)  # Mark this sample as an MGE
-                            else:
-                                num_skipped += 1
-                        
-                        num_valid = num_mges - num_skipped
-                        msg = f'Successfully extracted annotations for {num_valid} MGE genomes from parent genomes'
-                        if num_skipped > 0:
-                            msg += f' ({num_skipped} MGEs skipped due to no extractable genes)'
-                        if logger:
-                            logger.info(msg)
+                    for mge_id in mge_data['mge_wgs']:
+                        proteome_file = mge_data['mge_proteomes'][mge_id]
+                        if os.path.isfile(proteome_file) and os.path.getsize(proteome_file) > 0:
+                            sample_wgs[mge_id] = mge_data['mge_wgs'][mge_id]
+                            sample_proteomes[mge_id] = proteome_file
+                            sample_beds[mge_id] = mge_data['mge_beds'][mge_id]
+                            sample_is_mge.add(mge_id)  # Mark this sample as an MGE
+                            sample_mge_info[mge_id] = mge_data['mge_info'][mge_id]
                         else:
-                            sys.stdout.write(msg + '\n')
-                        
-                        # Update MGE protein listing files based on extracted proteomes
-                        phage_protein_listing_file = os.path.join(args.output_dir, "Sample_Phage_Proteins.txt")
-                        plasmid_protein_listing_file = os.path.join(args.output_dir, "Sample_Plasmid_Proteins.txt")
-                        update_mge_protein_listings_from_proteomes(
-                            args.output_dir, phage_protein_listing_file, 
-                            plasmid_protein_listing_file, logger
-                        )
-                    
+                            num_skipped += 1
+                    msg = f'Successfully extracted annotations for {num_mges - num_skipped} MGE genomes from parent genomes'
+                    if num_skipped > 0:
+                        msg += f' ({num_skipped} MGEs skipped due to no extractable genes)'
+                    _log_msg(msg)
+
+                    # Point the MGE protein listing to the extracted MGE genomes
+                    if os.path.isfile(mge_protein_listing_file):
+                        mge_entries, listing_source = read_mge_protein_listing(mge_protein_listing_file)
+                        mge_entries = remap_mge_protein_entries(mge_entries, mge_data)
+                        write_mge_protein_listing(mge_entries, mge_protein_listing_file, listing_source or mge_source)
+
                     # Create Step 2a.5 checkpoint
                     with open(step2a5_checkpoint_file, 'w') as f:
                         f.write("DONE")
                 else:
-                    msg = "Step 2a.5 checkpoint found - skipping MGE genome extraction"
-                    if logger:
-                        logger.info(msg)
-                    else:
-                        sys.stdout.write(msg + '\n')
-                    
+                    _log_msg("Step 2a.5 checkpoint found - skipping MGE genome extraction")
+
                     # Need to reload MGE genomes from previous run. MGE genome/proteome/BED files are
                     # written into Genome_Processing/{Genomes,Proteomes,BEDs}/ and named
-                    # '<parent>_plasmid_N' / '<parent>_phage_N' (the Extracted_*_Genomes/ dirs only hold
-                    # copies of the sequences). The Step 1 reload above may already have picked them up.
-                    import re
-                    mge_name_pattern = re.compile(r'^(.+)_(plasmid|phage)_\d+$')
-                    mge_metadata = {}
-                    mge_metadata_file = os.path.join(args.output_dir, "Sample_MGE_Metadata.txt")
-                    if os.path.exists(mge_metadata_file):
-                        with open(mge_metadata_file) as mge_handle:
-                            for i, line in enumerate(mge_handle):
-                                if i == 0:  # Skip header
-                                    continue
-                                parts = line.strip().split('\t')
-                                if len(parts) == 2:
-                                    mge_metadata[parts[0]] = (parts[1] == "True")
+                    # '<parent>_<plasmid|phage>_<N>'. The Step 1 reload above may already have picked them up.
+                    mge_metadata = load_mge_sample_metadata(os.path.join(args.output_dir, MGE_METADATA_FILE))
 
                     candidate_ids = set()
                     for cand_dir, cand_ext in [(wgs_dir, '.fna'), (faa_dir, '.faa'), (bed_dir, '.bed')]:
@@ -1855,14 +1939,10 @@ def run_bofasa_prep(args: argparse.Namespace) -> None:
                             for cand_file in sorted(os.listdir(cand_dir)):
                                 if cand_file.endswith(cand_ext):
                                     candidate_ids.add(cand_file[:-len(cand_ext)])
-                    parent_ids = set(c for c in candidate_ids if not mge_name_pattern.match(c))
 
                     num_reloaded = 0
-                    for mge_id in sorted(candidate_ids):
-                        mge_match = mge_name_pattern.match(mge_id)
-                        if not mge_match or mge_match.group(1) not in parent_ids:
-                            continue
-                        if mge_metadata and mge_id in mge_metadata and not mge_metadata[mge_id]:
+                    for mge_id in sorted(extracted_mge_ids(candidate_ids)):
+                        if mge_metadata and mge_id in mge_metadata and not mge_metadata[mge_id][0]:
                             continue
                         mge_fna = os.path.join(wgs_dir, f"{mge_id}.fna")
                         mge_faa = os.path.join(faa_dir, f"{mge_id}.faa")
@@ -1873,17 +1953,15 @@ def run_bofasa_prep(args: argparse.Namespace) -> None:
                             sample_proteomes[mge_id] = mge_faa
                             sample_beds[mge_id] = mge_bed
                             sample_is_mge.add(mge_id)  # Mark this sample as an MGE
+                            parsed = parse_extracted_mge_id(mge_id)
+                            sample_mge_info[mge_id] = (parsed[1], parsed[0])
                             num_reloaded += 1
                         else:
                             # Mirror the non-resume path: MGEs without extractable genes are skipped
                             sample_wgs.pop(mge_id, None)
                             sample_proteomes.pop(mge_id, None)
                             sample_beds.pop(mge_id, None)
-                    msg = f'Reloaded {num_reloaded} MGE genomes from previous run'
-                    if logger:
-                        logger.info(msg)
-                    else:
-                        sys.stdout.write(msg + '\n')
+                    _log_msg(f'Reloaded {num_reloaded} MGE genomes from previous run')
 
         elif args.run_genomad and not sample_wgs:
             msg = (
@@ -1955,13 +2033,13 @@ def run_bofasa_prep(args: argparse.Namespace) -> None:
                 sys.stderr.write(msg + '\n')
                 sys.exit(1)
 
-            # Save sample_is_mge metadata for downstream use
-            mge_metadata_file = os.path.join(args.output_dir, "Sample_MGE_Metadata.txt")
-            with open(mge_metadata_file, 'w') as mge_handle:
-                mge_handle.write("Sample\tIs_MGE\n")
-                for sample in sample_proteomes:
-                    is_mge = "True" if sample in sample_is_mge else "False"
-                    mge_handle.write(f"{sample}\t{is_mge}\n")
+            # Save MGE metadata (which samples are extracted MGEs, their type and parent) for downstream use
+            from .mge import write_mge_sample_metadata
+            mge_metadata_file = os.path.join(args.output_dir, MGE_METADATA_FILE)
+            write_mge_sample_metadata(
+                mge_metadata_file, sample_proteomes,
+                {s: info for s, info in sample_mge_info.items() if s in sample_is_mge}
+            )
             
             # Create Step 3 checkpoint
             with open(step3_checkpoint_file, 'w') as f:
@@ -1987,15 +2065,8 @@ def run_bofasa_prep(args: argparse.Namespace) -> None:
                         sample_ccds_proteomes[sample_name] = os.path.join(split_proteins_dir, ccds_file)
             
             # Reload sample_is_mge metadata
-            mge_metadata_file = os.path.join(args.output_dir, "Sample_MGE_Metadata.txt")
-            if os.path.exists(mge_metadata_file):
-                with open(mge_metadata_file) as mge_handle:
-                    for i, line in enumerate(mge_handle):
-                        if i == 0:  # Skip header
-                            continue
-                        parts = line.strip().split('\t')
-                        if len(parts) == 2 and parts[1] == "True":
-                            sample_is_mge.add(parts[0])
+            from .mge import mge_samples_from_metadata
+            sample_is_mge.update(mge_samples_from_metadata(os.path.join(args.output_dir, MGE_METADATA_FILE)))
 
         # Step 4: Finalize setting up for final bofasa analysis
         step4_checkpoint_file = os.path.join(checkdir, "Step4.txt")

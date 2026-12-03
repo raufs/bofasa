@@ -36,7 +36,8 @@ script-files=["src/bofasa/scripts/extract_og_pairs.py",
               "src/bofasa/scripts/determine_og_freqs.py",
               "src/bofasa/scripts/list_og_matrix.py",
               "src/bofasa/scripts/extract_focal_protein_dogs.py",
-              "src/bofasa/scripts/visualize_og_context.py"]
+              "src/bofasa/scripts/visualize_og_context.py",
+              "src/bofasa/scripts/query_og_pfam_domains.py"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

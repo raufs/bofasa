@@ -698,20 +698,39 @@ def assign_og_colors(context_data: Dict, color_scheme: str = 'tab20') -> Dict:
     return og_colors
 
 
+# Extracted MGE sample -> parent sample, loaded from the prep directory's
+# Sample_MGE_Metadata.txt in main() (see load_mge_parents)
+_MGE_PARENTS: Dict[str, str] = {}
+
+
+def load_mge_parents(prep_dir: str) -> None:
+    """Load the parent sample of each MGE genome extracted by bofasa prep -emg."""
+    from bofasa.mge import load_mge_sample_metadata, MGE_METADATA_FILE
+    _MGE_PARENTS.clear()
+    metadata = load_mge_sample_metadata(os.path.join(prep_dir, MGE_METADATA_FILE))
+    for sample, (is_mge, _, parent) in metadata.items():
+        if is_mge and parent:
+            _MGE_PARENTS[sample] = parent
+
+
 def get_parent_sample_name(sample_id: str) -> str:
     """
     Extract parent sample name from MGE-specific sample IDs.
     
-    When bofasa prep is run with -emg flag, phages and plasmids get separate
-    names like 'Staphylococcus_aureus_phage_3' or 'Staphylococcus_epidermidis_plasmid_1'.
-    This function extracts the parent sample name ('Staphylococcus_aureus').
+    When bofasa prep is run with -emg flag, MGEs get separate names like
+    'Staphylococcus_aureus_phage_3' or 'Staphylococcus_epidermidis_plasmid_1'
+    ('<parent>_<plasmid|phage>_<N>'). This function returns the parent sample name
+    ('Staphylococcus_aureus'), using the prep MGE metadata when available and
+    otherwise by stripping the suffix from the name.
     
     Args:
-        sample_id: Sample identifier (may include _phage_X or _plasmid_X suffix)
+        sample_id: Sample identifier (may include a _plasmid_N or _phage_N suffix)
         
     Returns:
         str: Parent sample name
     """
+    if sample_id in _MGE_PARENTS:
+        return _MGE_PARENTS[sample_id]
     pattern = r'_(phage|plasmid)_\d+$'
     parent = re.sub(pattern, '', sample_id)
     return parent
@@ -1701,6 +1720,7 @@ def visualize_og_context():
 
     # Load prep and run results
     sys.stderr.write("\nLoading bofasa results...\n")
+    load_mge_parents(prep_dir)
     prep_data = load_prep_results(prep_dir)
     run_data = load_run_results(run_dir)
     
@@ -1769,7 +1789,7 @@ def visualize_og_context():
     # Handle samples with multiple instances (paralogs)
     sys.stderr.write("\nHandling samples with multiple instances...\n")
 
-    # Count instances per PARENT sample (strips _phage_N/_plasmid_N suffixes),
+    # Count instances per PARENT sample (strips _plasmid_N/_phage_N suffixes of MGE genomes),
     # matching the same logic used by get_unique_sample_ids.  This ensures that
     # two different MGE sample_ids from the same genome (e.g. Staph_phage_1 and
     # Staph_plasmid_2) are treated as multiple instances and the tree is modified
@@ -1794,7 +1814,7 @@ def visualize_og_context():
         # Validate that tree tip labels match expected parent sample names.
         # The species tree must use genome-level labels (e.g. "Staphylococcus_aureus"),
         # NOT MGE-level labels (e.g. "Staphylococcus_aureus_phage_1"), because
-        # get_parent_sample_name strips the _phage_N/_plasmid_N suffix when building
+        # get_parent_sample_name strips the _plasmid_N/_phage_N suffix when building
         # molecule IDs. Warn early if there is a mismatch.
         try:
             tree_tips = set()
