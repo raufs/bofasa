@@ -31,26 +31,34 @@ def _probe_remote(url: str) -> Tuple[Optional[int], Optional[float], bool]:
     whether byte-range requests are honored) for a remote file.
     """
     size, mtime = None, None
-    try:
-        res = subprocess.run(
-            ["curl", "-s", "-I", "-L", "--max-time", "60", url], capture_output=True, text=True
-        )
-        # With redirects, curl prints a header block per hop - only the final one is relevant
-        for line in res.stdout.splitlines():
-            if line.upper().startswith("HTTP/"):
-                size, mtime = None, None
-                continue
-            key, _, val = line.partition(":")
-            key, val = key.strip().lower(), val.strip()
-            if key == "content-length" and val.isdigit():
-                size = int(val) if int(val) > 0 else None
-            elif key == "last-modified":
-                try:
-                    mtime = email.utils.parsedate_to_datetime(val).timestamp()
-                except Exception:
-                    pass
-    except Exception:
-        pass
+    # The header request can itself fail on a flaky connection - retry a few times, since
+    # without a size the download can neither be segmented nor checked for completeness
+    for attempt in range(3):
+        size, mtime = None, None
+        try:
+            res = subprocess.run(
+                ["curl", "-s", "-I", "-L", "--max-time", "60", url], capture_output=True, text=True
+            )
+            # With redirects, curl prints a header block per hop - only the final one is relevant
+            for line in res.stdout.splitlines():
+                if line.upper().startswith("HTTP/"):
+                    size, mtime = None, None
+                    continue
+                key, _, val = line.partition(":")
+                key, val = key.strip().lower(), val.strip()
+                if key == "content-length" and val.isdigit():
+                    size = int(val) if int(val) > 0 else None
+                elif key == "last-modified":
+                    try:
+                        mtime = email.utils.parsedate_to_datetime(val).timestamp()
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        if size is not None:
+            break
+        if attempt < 2:
+            time.sleep(5)
 
     supports_ranges = False
     if size is not None and size >= config.DOWNLOAD_SEGMENT_MIN_SIZE:
@@ -71,11 +79,49 @@ def _probe_remote(url: str) -> Tuple[Optional[int], Optional[float], bool]:
 
 
 def _curl_ok(cmd: List[str]) -> bool:
+    return _curl_returncode(cmd) == 0
+
+
+def _curl_returncode(cmd: List[str]) -> int:
     try:
-        return subprocess.run(cmd).returncode == 0
+        return subprocess.run(cmd).returncode
     except Exception as e:
         sys.stderr.write(f"Error: {e}\n")
-        return False
+        return -1
+
+
+# Attempts for a single-stream download. curl's own --retry does not cover a connection
+# dropped mid-transfer (e.g. error 56, "unexpected eof"), so failed attempts are resumed
+# from the partial file with "-C -".
+_DOWNLOAD_ATTEMPTS = 6
+_CURL_RESUME_UNSUPPORTED = 33  # server ignored the byte range - partial file cannot be resumed
+_CURL_HTTP_ERROR = 22          # with -f; e.g. 416 when resuming a file that is already complete
+
+
+def _download_single_stream(url: str, output_file: str, size: Optional[int]) -> bool:
+    """Download url to output_file over one connection, resuming after interruptions."""
+    for attempt in range(1, _DOWNLOAD_ATTEMPTS + 1):
+        have = os.path.getsize(output_file) if os.path.isfile(output_file) else 0
+        if size is not None and have == size:
+            return True  # a previous attempt received every byte before failing
+        if size is not None and have > size:
+            os.remove(output_file)
+            have = 0
+        cmd = _CURL_BASE + (["-C", "-"] if have > 0 else []) + ["-o", output_file, url]
+        rc = _curl_returncode(cmd)
+        if rc == 0 and os.path.isfile(output_file):
+            return True
+        if rc in (_CURL_RESUME_UNSUPPORTED, _CURL_HTTP_ERROR) and have > 0 and os.path.isfile(output_file):
+            os.remove(output_file)  # start over without resuming
+        if attempt < _DOWNLOAD_ATTEMPTS:
+            got = os.path.getsize(output_file) if os.path.isfile(output_file) else 0
+            sys.stdout.write(
+                f"  Download interrupted (curl exit {rc}) after {got / 1e6:,.0f} MB; "
+                f"retrying ({attempt + 1}/{_DOWNLOAD_ATTEMPTS}){' and resuming' if got else ''}...\n"
+            )
+            sys.stdout.flush()
+            time.sleep(min(10 * attempt, 60))
+    return False
 
 
 def _download_file(url: str, output_file: str, segments: int = config.DEFAULT_DOWNLOAD_SEGMENTS) -> bool:
@@ -144,7 +190,7 @@ def _download_file(url: str, output_file: str, segments: int = config.DEFAULT_DO
                     os.remove(part)
             success = success and os.path.isfile(output_file) and os.path.getsize(output_file) == size
         else:
-            success = _curl_ok(_CURL_BASE + ["-o", output_file, url]) and os.path.isfile(output_file)
+            success = _download_single_stream(url, output_file, size)
             if success and size is not None and os.path.getsize(output_file) != size:
                 sys.stdout.write(
                     f"Warning: size of {output_file} differs from the size reported by the server for {url}\n"
