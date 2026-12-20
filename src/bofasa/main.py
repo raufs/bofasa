@@ -324,7 +324,9 @@ def add_run_arguments(parser: argparse.ArgumentParser) -> None:
         "--core-genome",
         action="store_true",
         help="Construct core genome alignment(s) using (near) single-copy-core\n"
-        "resolved domain ortholog groups for phylogenomics.",
+        "resolved domain ortholog groups for phylogenomics. MGE genomes\n"
+        "extracted with prep -emg (plasmids/phages) are ignored: single-copy-core\n"
+        "status is determined using the genomes only.",
     )
     parser.add_argument(
         "-dj",

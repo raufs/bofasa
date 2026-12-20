@@ -65,6 +65,7 @@ Gene Calling (if FASTA) or CDS Extraction (if GenBank)
 - **GenBank files**: Direct CDS extraction with optional locus tag renaming
 - **Annotation directories**: Can use pre-computed Prokka/Bakta annotations directly
 - Locus tags are standardized (default: 3-letter prefix + numeric identifier)
+- Contigs are written longest first (ties broken by contig name) and genes in coordinate order within each contig, for every input type, so outputs - including renamed locus tags and gene calls from FASTA genomes - do not depend on the order of records or features in the input files
 
 **Key Parameters:**
 - `-i, --input-genomes`: Raw genome files in FASTA or GenBank format
@@ -466,6 +467,7 @@ Construct a concatenated multi-FASTA alignment of the strict or loose single-cop
 - `-ns, --near-scc-prop` (default: 0.95): Minimum proportion of genomes for a domain ortholog group to be considered part of the single-copy-core.
   - Lower values (0.80-0.90): More permissive, more genes
   - Higher values (0.98-1.00): Stricter core, fewer genes
+- MGE genomes extracted with `bofasa prep -emg` (plasmids/phages) are not part of the core genome: their columns are ignored when determining single-copy-core status (the proportion is computed over the genomes only), they are not aligned, and they get no row in the concatenated alignment. Without `-emg`, domain ortholog groups with a protein annotated as plasmid/phage (or IS element) inside a genome are excluded.
 
 > [!IMPORTANT]
 > An ortholog group can still be considered part of the loose single-copy-core (`-ns` <1.0) when genomes have multiple copies of it. These are ignored similar to the absence of the gene in other genomes. For instance, if your dataset has 100 genomes and 97 of the genomes have the focal ortholog group in single-copy, but 2 genomes lack it and 1 genome has two copies of the ortholog group, if `-ns` >= 0.97, then it is still considered part of the scc and treated as absent in that 1 genome with paralogs. **Also, if you are _not_ using a strict core genome (`-ns` set to 1.0), we recommend that you use a partition-based approach for phylogeny modeling and using the individual ortholog group alignments folder as input to IQ-TREE instead of the concatenated multi-FASTA file.**

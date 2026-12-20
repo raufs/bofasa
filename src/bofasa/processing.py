@@ -25,6 +25,28 @@ from . import config
 # No global variables needed for per-sample logging
 
 
+def sort_contig_records(records: List[Any]) -> List[Any]:
+    """
+    Order (contig_id, sequence) pairs canonically: longest first, ties broken by contig id.
+
+    bofasa prep writes contigs and genes in this order (genes by coordinate within a
+    contig) so that its outputs, including renamed locus tags, do not depend on the
+    order of records in the input files.
+    """
+    return sorted(records, key=lambda r: (-len(r[1]), r[0]))
+
+
+def write_sorted_fasta(input_file: str, output_file: str) -> List[Any]:
+    """Write the records of a (optionally gzipped) FASTA file in canonical contig order."""
+    opener = gzip.open if input_file.endswith('.gz') else open
+    with opener(input_file, 'rt') as handle:
+        records = sort_contig_records([(rec.id, str(rec.seq)) for rec in SeqIO.parse(handle, 'fasta')])
+    with open(output_file, 'w') as out:
+        for cid, seq in records:
+            out.write(f">{cid}\n{seq}\n")
+    return records
+
+
 def _get_cds_log_file(outdir: str, sample_name: str) -> str:
     """
     Get the path to the CDS logging file for a specific sample.
@@ -112,33 +134,29 @@ def run_pyrodigal_gene_calling(
         backend="detect"  # Use fastest available backend
     )
 
-    shutil.copy(input_file, os.path.join(outdir, f"{sample_name}.fna"))
-
-    # Read sequences
-    sequences = []
-    with open(input_file, 'r') as handle:
-        for record in SeqIO.parse(handle, 'fasta'):
-            sequences.append(record)
+    # Contigs in canonical order (longest first, ties by id), so training, gene order and
+    # locus tag numbering do not depend on the order of records in the input file
+    sequences = write_sorted_fasta(input_file, os.path.join(outdir, f"{sample_name}.fna"))
 
     # Predict genes with sequence tracking
     genes_with_contigs = []
     if meta_mode:
         # In metagenomic mode, we can directly find genes
-        for i, record in enumerate(sequences):
-            genes = gene_finder.find_genes(bytes(record.seq))
+        for i, (contig_id, seq) in enumerate(sequences):
+            genes = gene_finder.find_genes(seq.encode())
             for gene in genes:
-                genes_with_contigs.append((gene, record.id, i))
+                genes_with_contigs.append((gene, contig_id, i))
     else:
         # In single mode, train on all sequences first, then predict
         if len(sequences) > 0:
             # Train on all sequences to build the model (pass all sequences as separate arguments)
-            gene_finder.train(*(bytes(record.seq) for record in sequences))
-            
+            gene_finder.train(*(seq.encode() for _, seq in sequences))
+
             # Now predict genes on all sequences using the trained model
-            for i, record in enumerate(sequences):
-                genes = gene_finder.find_genes(bytes(record.seq))
+            for i, (contig_id, seq) in enumerate(sequences):
+                genes = gene_finder.find_genes(seq.encode())
                 for gene in genes:
-                    genes_with_contigs.append((gene, record.id, i))
+                    genes_with_contigs.append((gene, contig_id, i))
 
     # Write results
     write_gene_predictions(genes_with_contigs, sequences, outdir, sample_name)
@@ -148,6 +166,11 @@ def run_prodigal_command(
     input_file: str, outdir: str, sample_name: str, meta_mode: bool = False
 ) -> None:
     """Run prodigal command-line tool."""
+    # Gene calling runs on a copy of the genome with contigs in canonical order (longest
+    # first, ties by id), which is also the genome kept for downstream steps
+    sorted_genome = os.path.join(outdir, f"{sample_name}.fna")
+    write_sorted_fasta(input_file, sorted_genome)
+
     # Prepare command
     cmd = ['prodigal']
     if meta_mode:
@@ -157,7 +180,7 @@ def run_prodigal_command(
     cmd.extend(
         [
             '-i',
-            input_file,
+            sorted_genome,
             '-o',
             os.path.join(outdir, f"{sample_name}.gff"),
             '-a',
@@ -171,9 +194,6 @@ def run_prodigal_command(
     result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0:
         raise RuntimeError(f"Prodigal failed: {result.stderr}")
-
-    # Match the pyrodigal path: copy the original genome (not gene sequences)
-    shutil.copy(input_file, os.path.join(outdir, f"{sample_name}.fna"))
 
     # Rename prodigal gene IDs (GFF ID=1_1, FASTA >contig_1 # ... # ID=1_1;...)
     # into the same gene_i scheme written by the pyrodigal path so downstream
@@ -458,88 +478,97 @@ def process_genbank_file(
             genbank_handle = open(input_file, 'r')
 
         try:
+            # Collect contigs and their CDSs first, so that contigs (longest first, ties by
+            # id) and CDSs (by coordinates) are written - and locus tags assigned - in an
+            # order that does not depend on the order of records/features in the file
             record_count = 0
+            contigs = []
             for record in SeqIO.parse(genbank_handle, 'genbank'):
                 record_count += 1
                 scaffold = record.id
-                scaffold_length = len(str(record.seq))
-                
+                scaffold_seq = str(record.seq)
+
                 # Count CDS features
                 cds_count = sum(1 for feature in record.features if feature.type == "CDS")
                 if cds_count == 0:
                     sys.stdout.write(f"Warning: No CDS features found in record {scaffold} of {input_file}\n")
                     _log_cds_issue(outdir, sample_name, scaffold, "N/A", "no_cds_features", f"No CDS features found in record")
 
-                # Write genome sequence
-                genome_handle.write(f">{scaffold}\n{str(record.seq)}\n")
-
-                # Process features
+                cds_entries = []
                 for feature in record.features:
-                    if feature.type == "CDS":
-                        # Extract coordinates using Biopython functionality
-                        start, end, direction, success = _parse_complex_location(feature, record, outdir, sample_name, scaffold)
-                        if not success:
-                            continue
+                    if feature.type != "CDS":
+                        continue
+                    # Extract coordinates using Biopython functionality
+                    start, end, direction, success = _parse_complex_location(feature, record, outdir, sample_name, scaffold)
+                    if not success:
+                        continue
 
-                        # Extract locus tag and protein sequence
+                    try:
+                        locus_tag_list = feature.qualifiers.get('locus_tag')
+                        old_locus_tag = locus_tag_list[0] if locus_tag_list else None
+                    except (KeyError, IndexError):
                         old_locus_tag = None
-                        protein_sequence = None
 
-                        try:
-                            locus_tag_list = feature.qualifiers.get('locus_tag')
-                            old_locus_tag = locus_tag_list[0] if locus_tag_list else None
-                        except (KeyError, IndexError):
-                            old_locus_tag = None
+                    # Extract translation from qualifiers only
+                    translation_list = feature.qualifiers.get('translation')
+                    if translation_list:
+                        protein_sequence = str(translation_list[0]).replace('*', '')
+                    else:
+                        # No translation qualifier - log as issue and skip
+                        feature_info = f"no_translation_{old_locus_tag or 'unknown'}"
+                        _log_cds_issue(outdir, sample_name, scaffold, feature_info, "no_translation", "CDS feature has no translation qualifier")
+                        continue
 
-                        # Extract translation from qualifiers only
-                        translation_list = feature.qualifiers.get('translation')
-                        if translation_list:
-                            protein_sequence = str(translation_list[0]).replace('*', '')
-                        else:
-                            # No translation qualifier - log as issue and skip
-                            feature_info = f"no_translation_{old_locus_tag or 'unknown'}"
-                            _log_cds_issue(outdir, sample_name, scaffold, feature_info, "no_translation", "CDS feature has no translation qualifier")
-                            continue
+                    if not protein_sequence or len(protein_sequence) < min_length:
+                        feature_info = f"short_protein_{old_locus_tag or 'unknown'}"
+                        protein_len = len(protein_sequence) if protein_sequence else 0
+                        _log_cds_issue(outdir, sample_name, scaffold, feature_info, "short_protein", f"Protein too short: {protein_len} < {min_length}")
+                        continue
 
-                        if not protein_sequence or len(protein_sequence) < min_length:
-                            feature_info = f"short_protein_{old_locus_tag or 'unknown'}"
-                            protein_len = len(protein_sequence) if protein_sequence else 0
-                            _log_cds_issue(outdir, sample_name, scaffold, feature_info, "short_protein", f"Protein too short: {protein_len} < {min_length}")
-                            continue
+                    cds_entries.append((start, end, direction, old_locus_tag or '', protein_sequence))
 
-                        # Create new locus tag if requested
-                        if locus_tag is not None:
-                            new_locus_tag = f"{locus_tag}_{locus_tag_counter:06d}"
-                            locus_tag_counter += 1
-                        else:
-                            # Fallback includes the sample name so CDSs lacking a
-                            # locus_tag do not collide across samples
-                            new_locus_tag = (
-                                old_locus_tag or f"{sample_name}_gene_{locus_tag_counter:06d}"
-                            )
-                            locus_tag_counter += 1
-                        prot_id_counts[new_locus_tag] += 1
+                cds_entries.sort()
+                contigs.append((scaffold, scaffold_seq, cds_entries))
 
-                        # Determine protein score based on scaffold position
-                        protein_score = '1'
-                        if (scaffold_length - end) < 1000 or start < 1000:
-                            protein_score = '0'
+            for scaffold, scaffold_seq, cds_entries in sorted(contigs, key=lambda c: (-len(c[1]), c[0])):
+                scaffold_length = len(scaffold_seq)
+                genome_handle.write(f">{scaffold}\n{scaffold_seq}\n")
 
-                        # Write BED entry
-                        bed_handle.write(
-                            f"{scaffold}\t{start}\t{end}\t{new_locus_tag}\t{protein_score}\t{direction}\n"
+                for start, end, direction, old_locus_tag, protein_sequence in cds_entries:
+                    old_locus_tag = old_locus_tag or None
+
+                    # Create new locus tag if requested
+                    if locus_tag is not None:
+                        new_locus_tag = f"{locus_tag}_{locus_tag_counter:06d}"
+                    else:
+                        # Fallback includes the sample name so CDSs lacking a
+                        # locus_tag do not collide across samples
+                        new_locus_tag = (
+                            old_locus_tag or f"{sample_name}_gene_{locus_tag_counter:06d}"
                         )
+                    locus_tag_counter += 1
+                    prot_id_counts[new_locus_tag] += 1
 
-                        # Write protein sequence
-                        proteome_handle.write(
-                            f">{new_locus_tag} {scaffold} {start} {end} {direction}\n{protein_sequence}\n"
-                        )
+                    # Determine protein score based on scaffold position
+                    protein_score = '1'
+                    if (scaffold_length - end) < 1000 or start < 1000:
+                        protein_score = '0'
 
-                        # Write name mapping if locus tag was changed
-                        if old_locus_tag and old_locus_tag != new_locus_tag:
-                            map_handle.write(f"{old_locus_tag}\t{new_locus_tag}\n")
+                    # Write BED entry
+                    bed_handle.write(
+                        f"{scaffold}\t{start}\t{end}\t{new_locus_tag}\t{protein_score}\t{direction}\n"
+                    )
 
-                        protein_count += 1
+                    # Write protein sequence
+                    proteome_handle.write(
+                        f">{new_locus_tag} {scaffold} {start} {end} {direction}\n{protein_sequence}\n"
+                    )
+
+                    # Write name mapping if locus tag was changed
+                    if old_locus_tag and old_locus_tag != new_locus_tag:
+                        map_handle.write(f"{old_locus_tag}\t{new_locus_tag}\n")
+
+                    protein_count += 1
 
         finally:
             genbank_handle.close()
@@ -669,13 +698,14 @@ def _process_single_genome(args):
             meta_mode=meta_mode
         )
         
-        # Create formatted files with locus tags and copy original genome file
+        # Create formatted files with locus tags and copy the genome (contigs in the
+        # canonical order written by gene calling)
         create_formatted_annotation_files(
             outdir=prodigal_outdir,
             sample_name=sample,
             locus_tag=sample_locus_tag,
             min_length=min_length,
-            input_genome_file=sample_assembly
+            input_genome_file=os.path.join(prodigal_outdir, f"{sample}.fna")
         )
         
         return (sample, True, None)
@@ -1236,6 +1266,118 @@ def split_by_idx(S: List[Any], list_of_indices: List[int]) -> List[List[Any]]:
         left = right
     yield S[left:]
 
+def _process_gff_annotation(
+    gff_file: str,
+    faa_file: Optional[str],
+    fna_file: Optional[str],
+    outdir: str,
+    sample_name: str,
+    locus_tag: Optional[str],
+    min_length: int,
+) -> int:
+    """
+    Shared processing of Prokka/Bakta annotations (GFF + proteins + contigs) into the
+    BED, proteome and genome files of bofasa prep.
+
+    Contigs are written longest first (ties by name) and CDSs in coordinate order within
+    each contig, so outputs - and renamed locus tags - do not depend on the order of
+    records in the input files.
+
+    Returns:
+        Number of proteins written.
+    """
+    bed_file = os.path.join(outdir, f"BEDs/{sample_name}.bed")
+    proteome_file = os.path.join(outdir, f"Proteomes/{sample_name}.faa")
+    genome_file = os.path.join(outdir, f"Genomes/{sample_name}.fna")
+
+    # Contigs, in the canonical (length, name) order
+    contigs = []
+    if fna_file:
+        with open(fna_file, 'r') as fna_handle:
+            contigs = sort_contig_records(
+                [(record.id, str(record.seq)) for record in SeqIO.parse(fna_handle, 'fasta')]
+            )
+    scaffold_lengths = {cid: len(seq) for cid, seq in contigs}
+    contig_rank = {cid: i for i, (cid, _) in enumerate(contigs)}
+
+    # Proteins (the BED applies the same min_length filter as the proteome)
+    proteins: Dict[str, str] = {}
+    if faa_file:
+        with open(faa_file, 'r') as faa_handle:
+            for record in SeqIO.parse(faa_handle, 'fasta'):
+                proteins[record.id] = str(record.seq)
+
+    cds_entries = []
+    with open(gff_file, 'r') as gff_handle:
+        for line in gff_handle:
+            if line.startswith('##FASTA'):
+                break
+            if line.startswith('#'):
+                continue
+            parts = line.strip().split('\t')
+            if len(parts) < 9 or parts[2] != 'CDS':
+                continue
+            attributes = {}
+            for attr in parts[8].split(';'):
+                if '=' in attr:
+                    key, value = attr.split('=', 1)
+                    attributes[key] = value
+            old_locus_tag = attributes.get('ID', '').replace('locus_tag=', '')
+            if not old_locus_tag:
+                continue
+            if old_locus_tag in proteins and len(proteins[old_locus_tag]) < min_length:
+                continue
+            cds_entries.append((parts[0], int(parts[3]), int(parts[4]), parts[6], old_locus_tag))
+
+    # Canonical order: contig rank (contigs missing from the FASTA last, by name), then coordinates
+    cds_entries.sort(key=lambda x: (contig_rank.get(x[0], len(contig_rank)), x[0], x[1], x[2], x[3], x[4]))
+
+    prot_id_counts = defaultdict(int)
+    old_to_new = {}
+    with open(bed_file, 'w') as bed_handle:
+        for i, (scaffold, start, end, strand, old_locus_tag) in enumerate(cds_entries):
+            final_lt = old_locus_tag
+            if locus_tag is not None:
+                final_lt = f"{locus_tag}_{i + 1:06d}"
+                old_to_new[old_locus_tag] = f"{final_lt} {scaffold} {start} {end} {strand}"
+
+            prot_score = '1'
+            if scaffold in scaffold_lengths:
+                if (scaffold_lengths[scaffold] - end) < 1000 or start < 1000:
+                    prot_score = '0'
+            elif start < 1000:
+                prot_score = '0'
+
+            prot_id_counts[final_lt] += 1
+            bed_handle.write(f"{scaffold}\t{start}\t{end}\t{final_lt}\t{prot_score}\t{strand}\n")
+
+    for pi in prot_id_counts:
+        if prot_id_counts[pi] != 1:
+            raise ValueError(f"Not all protein locus tags across genomes are unique! Please try running bofasa_prep again with the --rename-locus-tags option.")
+
+    # Proteome in BED order, followed by any proteins without a CDS line in the GFF (by name)
+    protein_count = 0
+    if faa_file:
+        in_bed = [x[4] for x in cds_entries if x[4] in proteins]
+        in_bed_set = set(in_bed)
+        rest = sorted(p for p in proteins if p not in in_bed_set)
+        with open(proteome_file, 'w') as proteome_handle:
+            for old_lt in in_bed + rest:
+                seq = proteins[old_lt]
+                if len(seq) < min_length:
+                    continue
+                final_lt = old_to_new.get(old_lt, old_lt) if locus_tag is not None else old_lt
+                proteome_handle.write(f">{final_lt}\n{seq}\n")
+                protein_count += 1
+
+    if fna_file:
+        with open(genome_file, 'w') as genome_handle:
+            for cid, seq in contigs:
+                genome_handle.write(f">{cid}\n{seq}\n")
+
+    return protein_count
+
+
 def process_prokka_directory(
     prokka_dir: str,
     outdir: str,
@@ -1253,12 +1395,9 @@ def process_prokka_directory(
         locus_tag: Locus tag prefix (optional)
         min_length: Minimum protein length
     """
-    # Find Prokka output files
     gff_file = None
     faa_file = None
     fna_file = None
-    
-    # Look for Prokka output files
     for file in sorted(os.listdir(prokka_dir)):
         if file.endswith('.gff'):
             gff_file = os.path.join(prokka_dir, file)
@@ -1266,133 +1405,13 @@ def process_prokka_directory(
             faa_file = os.path.join(prokka_dir, file)
         elif file.endswith('.fna'):
             fna_file = os.path.join(prokka_dir, file)
-    
+
     if not gff_file:
         raise FileNotFoundError(f"No GFF file found in Prokka directory: {prokka_dir}")
-    
-    # Create output file paths
-    bed_file = os.path.join(outdir, f"BEDs/{sample_name}.bed")
-    proteome_file = os.path.join(outdir, f"Proteomes/{sample_name}.faa")
-    genome_file = os.path.join(outdir, f"Genomes/{sample_name}.fna")
 
-    # Initialize counters and mappings
-    locus_tag_counter = 0
-    protein_count = 0
-    sample_old_to_new_lts = {}
-    prot_id_counts = defaultdict(int)
-
-    # Get scaffold lengths if genome file is available
-    scaffold_lengths = {}
-    if fna_file:
-        with open(fna_file, 'r') as fna_handle:
-            for record in SeqIO.parse(fna_handle, 'fasta'):
-                scaffold = record.id
-                scaffold_lengths[scaffold] = len(str(record.seq))
-
-    # Protein lengths, so the BED applies the same min_length filter as the proteome
-    protein_lengths = {}
-    if faa_file:
-        with open(faa_file, 'r') as faa_handle:
-            for record in SeqIO.parse(faa_handle, 'fasta'):
-                protein_lengths[record.id] = len(str(record.seq))
-
-    # Process GFF file to create BED file
-    with open(bed_file, 'w') as bed_handle:
-        with open(gff_file, 'r') as gff_handle:
-            for line in gff_handle:
-                if line.startswith('#'):
-                    continue
-
-                parts = line.strip().split('\t')
-                if len(parts) < 9 or parts[2] != 'CDS':
-                    continue
-
-                scaffold = parts[0]
-                start = int(parts[3])
-                end = int(parts[4])
-                strand = parts[6]
-
-                # Parse attributes
-                attributes = {}
-                for attr in parts[8].split(';'):
-                    if '=' in attr:
-                        key, value = attr.split('=', 1)
-                        attributes[key] = value
-
-                # Extract locus tag
-                old_locus_tag = attributes.get('ID', '').replace('locus_tag=', '')
-                if not old_locus_tag:
-                    continue
-
-                if old_locus_tag in protein_lengths and protein_lengths[old_locus_tag] < min_length:
-                    continue
-
-                final_lt = old_locus_tag
-                
-                # Create new locus tag if requested (matching previous version's format)
-                if locus_tag is not None:
-                    if (locus_tag_counter + 1) < 10:
-                        pid = '00000' + str(locus_tag_counter + 1)
-                    elif (locus_tag_counter + 1) < 100:
-                        pid = '0000' + str(locus_tag_counter + 1)
-                    elif (locus_tag_counter + 1) < 1000:
-                        pid = '000' + str(locus_tag_counter + 1)
-                    elif (locus_tag_counter + 1) < 10000:
-                        pid = '00' + str(locus_tag_counter + 1)
-                    elif (locus_tag_counter + 1) < 100000:
-                        pid = '0' + str(locus_tag_counter + 1)
-                    else:
-                        pid = str(locus_tag_counter + 1)
-                    
-                    new_lt = locus_tag + '_' + pid
-                    sample_old_to_new_lts[old_locus_tag] = [new_lt, scaffold, str(start), str(end), strand]
-                    final_lt = new_lt
-                
-                locus_tag_counter += 1
-                
-                # Determine if near scaffold edge
-                prot_score = '1'
-                if scaffold in scaffold_lengths:
-                    if (scaffold_lengths[scaffold] - end) < 1000 or start < 1000:
-                        prot_score = '0'
-                elif start < 1000:
-                    prot_score = '0'
-                
-                prot_id_counts[final_lt] += 1
-                
-                # Write BED entry
-                bed_handle.write(
-                    f"{scaffold}\t{start}\t{end}\t{final_lt}\t{prot_score}\t{strand}\n"
-                )
-
-    # Check for duplicate locus tags
-    for pi in prot_id_counts:
-        if prot_id_counts[pi] != 1:
-            raise ValueError(f"Not all protein locus tags across genomes are unique! Please try running bofasa_prep again with the --rename-locus-tags option.")
-
-    # Process FAA file to create proteome file
-    if faa_file:
-        with open(proteome_file, 'w') as proteome_handle:
-            with open(faa_file, 'r') as faa_handle:
-                for record in SeqIO.parse(faa_handle, 'fasta'):
-                    old_lt = record.id
-                    final_lt = old_lt
-                    
-                    # Use new locus tag if available (matching previous version's format)
-                    if locus_tag is not None and old_lt in sample_old_to_new_lts:
-                        final_lt = ' '.join(sample_old_to_new_lts[old_lt])
-                    
-                    # Check minimum length
-                    if len(str(record.seq)) >= min_length:
-                        proteome_handle.write(f">{final_lt}\n{str(record.seq)}\n")
-                        protein_count += 1
-
-    # Copy genome sequence if available
-    if fna_file:
-        with open(fna_file, 'r') as fna_handle:
-            with open(genome_file, 'w') as genome_handle:
-                genome_handle.write(fna_handle.read())
-
+    protein_count = _process_gff_annotation(
+        gff_file, faa_file, fna_file, outdir, sample_name, locus_tag, min_length
+    )
     sys.stdout.write(f"Processed {protein_count} proteins from Prokka directory.\n")
 
 
@@ -1413,12 +1432,9 @@ def process_bakta_directory(
         locus_tag: Locus tag prefix (optional)
         min_length: Minimum protein length
     """
-    # Find Bakta output files
     gff_file = None
     faa_file = None
     fna_file = None
-    
-    # Look for Bakta output files
     for file in sorted(os.listdir(bakta_dir)):
         if file.endswith('.gff3'):
             gff_file = os.path.join(bakta_dir, file)
@@ -1426,133 +1442,13 @@ def process_bakta_directory(
             faa_file = os.path.join(bakta_dir, file)
         elif file.endswith('.fna'):
             fna_file = os.path.join(bakta_dir, file)
-    
+
     if not gff_file:
         raise FileNotFoundError(f"No GFF3 file found in Bakta directory: {bakta_dir}")
-    
-    # Create output file paths
-    bed_file = os.path.join(outdir, f"BEDs/{sample_name}.bed")
-    proteome_file = os.path.join(outdir, f"Proteomes/{sample_name}.faa")
-    genome_file = os.path.join(outdir, f"Genomes/{sample_name}.fna")
 
-    # Initialize counters and mappings
-    locus_tag_counter = 0
-    protein_count = 0
-    sample_old_to_new_lts = {}
-    prot_id_counts = defaultdict(int)
-
-    # Get scaffold lengths if genome file is available
-    scaffold_lengths = {}
-    if fna_file:
-        with open(fna_file, 'r') as fna_handle:
-            for record in SeqIO.parse(fna_handle, 'fasta'):
-                scaffold = record.id
-                scaffold_lengths[scaffold] = len(str(record.seq))
-
-    # Protein lengths, so the BED applies the same min_length filter as the proteome
-    protein_lengths = {}
-    if faa_file:
-        with open(faa_file, 'r') as faa_handle:
-            for record in SeqIO.parse(faa_handle, 'fasta'):
-                protein_lengths[record.id] = len(str(record.seq))
-
-    # Process GFF3 file to create BED file
-    with open(bed_file, 'w') as bed_handle:
-        with open(gff_file, 'r') as gff_handle:
-            for line in gff_handle:
-                if line.startswith('#'):
-                    continue
-
-                parts = line.strip().split('\t')
-                if len(parts) < 9 or parts[2] != 'CDS':
-                    continue
-
-                scaffold = parts[0]
-                start = int(parts[3])
-                end = int(parts[4])
-                strand = parts[6]
-
-                # Parse attributes
-                attributes = {}
-                for attr in parts[8].split(';'):
-                    if '=' in attr:
-                        key, value = attr.split('=', 1)
-                        attributes[key] = value
-
-                # Extract locus tag
-                old_locus_tag = attributes.get('ID', '').replace('locus_tag=', '')
-                if not old_locus_tag:
-                    continue
-
-                if old_locus_tag in protein_lengths and protein_lengths[old_locus_tag] < min_length:
-                    continue
-
-                final_lt = old_locus_tag
-                
-                # Create new locus tag if requested (matching previous version's format)
-                if locus_tag is not None:
-                    if (locus_tag_counter + 1) < 10:
-                        pid = '00000' + str(locus_tag_counter + 1)
-                    elif (locus_tag_counter + 1) < 100:
-                        pid = '0000' + str(locus_tag_counter + 1)
-                    elif (locus_tag_counter + 1) < 1000:
-                        pid = '000' + str(locus_tag_counter + 1)
-                    elif (locus_tag_counter + 1) < 10000:
-                        pid = '00' + str(locus_tag_counter + 1)
-                    elif (locus_tag_counter + 1) < 100000:
-                        pid = '0' + str(locus_tag_counter + 1)
-                    else:
-                        pid = str(locus_tag_counter + 1)
-                    
-                    new_lt = locus_tag + '_' + pid
-                    sample_old_to_new_lts[old_locus_tag] = [new_lt, scaffold, str(start), str(end), strand]
-                    final_lt = new_lt
-                
-                locus_tag_counter += 1
-                
-                # Determine if near scaffold edge
-                prot_score = '1'
-                if scaffold in scaffold_lengths:
-                    if (scaffold_lengths[scaffold] - end) < 1000 or start < 1000:
-                        prot_score = '0'
-                elif start < 1000:
-                    prot_score = '0'
-                
-                prot_id_counts[final_lt] += 1
-                
-                # Write BED entry
-                bed_handle.write(
-                    f"{scaffold}\t{start}\t{end}\t{final_lt}\t{prot_score}\t{strand}\n"
-                )
-
-    # Check for duplicate locus tags
-    for pi in prot_id_counts:
-        if prot_id_counts[pi] != 1:
-            raise ValueError(f"Not all protein locus tags across genomes are unique! Please try running bofasa_prep again with the --rename-locus-tags option.")
-
-    # Process FAA file to create proteome file
-    if faa_file:
-        with open(proteome_file, 'w') as proteome_handle:
-            with open(faa_file, 'r') as faa_handle:
-                for record in SeqIO.parse(faa_handle, 'fasta'):
-                    old_lt = record.id
-                    final_lt = old_lt
-                    
-                    # Use new locus tag if available (matching previous version's format)
-                    if locus_tag is not None and old_lt in sample_old_to_new_lts:
-                        final_lt = ' '.join(sample_old_to_new_lts[old_lt])
-                    
-                    # Check minimum length
-                    if len(str(record.seq)) >= min_length:
-                        proteome_handle.write(f">{final_lt}\n{str(record.seq)}\n")
-                        protein_count += 1
-
-    # Copy genome sequence if available
-    if fna_file:
-        with open(fna_file, 'r') as fna_handle:
-            with open(genome_file, 'w') as genome_handle:
-                genome_handle.write(fna_handle.read())
-
+    protein_count = _process_gff_annotation(
+        gff_file, faa_file, fna_file, outdir, sample_name, locus_tag, min_length
+    )
     sys.stdout.write(f"Processed {protein_count} proteins from Bakta directory.\n")
 
 

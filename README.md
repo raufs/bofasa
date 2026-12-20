@@ -300,6 +300,7 @@ bofasa also provides several additional utility scripts:
 - `list_og_matrix.py` - List an OrthoFinder-style ortholog group matrix in a simple two-column table format
 - `extract_focal_protein_dogs.py` - Extract the domain ortholog groups of a focal protein from bofasa results
 - `extract_genomad_proteomes.py` - Consolidate virus/prophage proteomes from multiple geNomad results directories
+- `extract_og_sequences.py` - Extract the protein (or nucleotide coding) sequences of a protein ortholog group, or the domain chunks of a domain ortholog group, by its name
 - `query_og_pfam_domains.py` - Find protein ortholog groups with a Pfam domain of interest, reporting the percentage of members carrying the domain and an overview of their domain architectures
 - `visualize_og_context.py` - Visualize the context of focal ortholog groups of interest. ***Is still experimental!***
   

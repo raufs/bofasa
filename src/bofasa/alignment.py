@@ -11,7 +11,7 @@ import sys
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 from collections import defaultdict
-from typing import Any, Dict, List, Set
+from typing import Any, Dict, List, Set, Tuple
 from Bio import SeqIO
 from .utils import assess_job_intensity, setup_ready_directory, _iter_progress, multi_process, thread_imap
 from . import config
@@ -458,63 +458,79 @@ def create_near_scc_resolved_domain_protein_alignments(
         for type_proteins in mge_type_proteins.values():
             mge_set.update(type_proteins)
 
+        # MGE genomes extracted with bofasa prep -emg (plasmids/phages as separate samples)
+        # are not part of the core genome: their columns are ignored when determining
+        # (near) single-copy-core DOGs and they get no row in the core genome alignment
+        from .mge import MGE_METADATA_FILE, mge_samples_from_metadata
+        mge_samples: Set[str] = mge_samples_from_metadata(
+            os.path.join(bofasa_prep_dir, MGE_METADATA_FILE)
+        )
+
         # Parse domain ortholog groups and filter by MGE content and single-copy status
         prot_to_og: Dict[str, str] = {}
         samples: List[str] = []
+        genome_columns: List[int] = []
 
         with open(resulting_dogs_file) as orof:
             for i, line in enumerate(orof):
-                line = line.strip()
-                ls = line.split('\t')
+                ls = line.rstrip('\n').split('\t')
                 if i == 0:
-                    samples = ls[1:]
+                    all_samples = ls[1:]
+                    genome_columns = [j for j, sample in enumerate(all_samples, start=1)
+                                      if sample not in mge_samples]
+                    samples = [ls[j] for j in genome_columns]
+                    excluded = len(all_samples) - len(samples)
+                    if excluded:
+                        log_object.info(
+                            f"Core genome: ignoring {excluded} extracted MGE (plasmid/phage) "
+                            f"sample(s); single-copy-core status is based on {len(samples)} genomes"
+                        )
+                    if not samples:
+                        raise RuntimeError("No (non-MGE) genomes found for core genome construction.")
                     continue
 
                 og: str = ls[0]
-                og_has_mge_prot: bool = False
+                cells: List[str] = [ls[j] if j < len(ls) else '' for j in genome_columns]
 
-                # Check if OG contains MGE proteins
-                for lts in ls[1:]:
+                # Check if OG contains MGE proteins (IS elements, and plasmid/phage proteins
+                # annotated within genomes when MGEs were not extracted as separate samples)
+                og_has_mge_prot: bool = False
+                for lts in cells:
                     for lt in lts.split(','):
                         lt = lt.strip()
-                        if lt == '':
-                            continue
-                        if lt.split('|')[1] in mge_set:
+                        if lt and lt.split('|')[1] in mge_set:
                             og_has_mge_prot = True
 
                 if not allow_mge and og_has_mge_prot:
                     continue
 
-                # Check single-copy status across samples
-                samples_with_sc: Set[str] = set()
-                for j, lts in enumerate(ls[1:]):
-                    s: str = samples[j]
-                    if ',' in lts:
-                        continue
-                    for lt in lts.split(', '):
-                        lt = lt.strip()
-                        if lt != '':
-                            samples_with_sc.add(lt)
+                # Genomes with exactly one copy of the DOG
+                sc_chunks: List[str] = []
+                for lts in cells:
+                    members = [lt.strip() for lt in lts.split(',') if lt.strip()]
+                    if len(members) == 1:
+                        sc_chunks.append(members[0])
 
                 # Only include OGs that meet the near single-copy-core threshold
-                if float(len(samples_with_sc) / len(samples)) >= near_scc_prop:
-                    for lt in samples_with_sc:
+                if float(len(sc_chunks) / len(samples)) >= near_scc_prop:
+                    for lt in sc_chunks:
                         prot_to_og[lt] = og
 
-        # Extract protein sequences for selected OGs
+        # Extract protein sequences for selected OGs (written sorted by header, so the
+        # aligner input does not depend on the order of proteins in the input files)
+        og_seqs: Dict[str, List[Tuple[str, str]]] = defaultdict(list)
         proteome_dir: str = os.path.join(bofasa_prep_dir, 'Domain_and_Interdomain_FASTAs')
         for f in sorted(os.listdir(proteome_dir)):
             if not f.endswith('.faa'):
                 continue
-            s: str = '.faa'.join(f.split('.faa')[:-1])
             with open(os.path.join(proteome_dir, f)) as opf:
                 for rec in SeqIO.parse(opf, 'fasta'):
-                    lt: str = rec.id
-                    if lt in prot_to_og:
-                        og: str = prot_to_og[lt]
-                        outf: str = os.path.join(dogs_seqs_dir, og + '.faa')
-                        with open(outf, 'a+') as outfh:
-                            outfh.write(f'>{lt}\n{str(rec.seq)}\n')
+                    if rec.id in prot_to_og:
+                        og_seqs[prot_to_og[rec.id]].append((rec.id, str(rec.seq)))
+        for og, seqs in og_seqs.items():
+            with open(os.path.join(dogs_seqs_dir, og + '.faa'), 'w') as outfh:
+                for lt, seq in sorted(seqs):
+                    outfh.write(f'>{lt}\n{seq}\n')
 
         # Create alignment and trimming commands
         msa_trim_cmds: List[List[str]] = []
@@ -588,10 +604,11 @@ def create_near_scc_resolved_domain_protein_alignments(
                 if s not in samples_accounted:
                     sample_seqs[s] += ('-' * seqlen)
 
-        # Write merged core genome alignment
+        # Write merged core genome alignment (genomes in the order of the DOG table)
         with open(merged_core_genome_file, 'w') as aln_handle:
-            for s in sample_seqs:
-                aln_handle.write(f'>{s}\n{sample_seqs[s]}\n')
+            for s in samples:
+                if s in sample_seqs:
+                    aln_handle.write(f'>{s}\n{sample_seqs[s]}\n')
 
         log_object.info("Near single-copy-core resolved domain protein alignments completed successfully")
 

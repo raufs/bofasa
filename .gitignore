@@ -14,3 +14,6 @@ dist/
 
 # Test fixtures extracted from tests/data/*.tar.gz at test time
 tests/data/.extracted/
+
+# Local test runs
+test_case/
